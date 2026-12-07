@@ -12,7 +12,7 @@ import { GENERATED_UUID } from "./runtime/determinism.ts";
 import type { ChildJob } from "./runtime/protocol.ts";
 import { compareStates, healthProblems, type DatabaseState } from "./sqlite/inspect.ts";
 
-export const CHECKS = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "retreat", "crash"] as const;
+export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash"] as const;
 export type CheckName = (typeof CHECKS)[number];
 
 export interface Finding {
@@ -76,6 +76,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     if (context.enabled.has("fresh-equivalence") && migrated.length) await checkFreshEquivalence(context, migrated);
     const newest = (migrated.at(-1) ?? upgraded.at(-1))?.golden;
     if (context.enabled.has("retreat") && newest) await checkRetreat(context, newest);
+    if (context.enabled.has("same-version")) await checkSameVersion(context);
   } finally {
     context.scratch.dispose();
   }
@@ -232,6 +233,46 @@ async function checkFreshEquivalence(context: Context, migrated: readonly { fixt
       fail(fixture.id, `the upgraded database differs from a fresh install: ${difference}`);
     }
   }
+}
+
+/**
+ * Releases that declare the same schema version must create the same schema.
+ * If a migration was edited after it shipped, databases written by the first
+ * release say they are at that version but never get the edit.
+ */
+async function checkSameVersion(context: Context): Promise<void> {
+  const { loaded } = context;
+  const groups = new Map<number, Release[]>();
+  for (const release of loaded.config.releases) {
+    if (release.schemaVersion > loaded.target.schemaVersion) continue;
+    groups.set(release.schemaVersion, [...(groups.get(release.schemaVersion) ?? []), release]);
+  }
+  const shared = [...groups.values()].filter((group) => group.length > 1);
+  const schema = loaded.config.schema?.compare ?? "exact";
+  await mapLimit(shared, context.jobs, async (group) => {
+    const fresh = await mapLimit(group, context.jobs, async (release) => {
+      const directory = context.scratch.directory("same-version");
+      const outcome = await open(context, release, directory);
+      return { release, directory, outcome };
+    });
+    const [first, ...rest] = fresh;
+    const fixture = `schema-${first!.release.schemaVersion}`;
+    const fail = (message: string) => context.findings.push({ check: "same-version", severity: "fail", fixture, message });
+    for (const { release, outcome } of fresh) {
+      if (outcome.result.status !== "ok") fail(`${release.id} could not create a new database: ${describe(outcome)}`);
+    }
+    if (first!.outcome.result.status !== "ok") return;
+    const expected = state(context, first!.directory);
+    for (const other of rest) {
+      if (other.outcome.result.status !== "ok") continue;
+      const differences = compareStates(expected, state(context, other.directory), { schema, data: false });
+      if (differences.length) {
+        fail(`${first!.release.id} and ${other.release.id} both create schema ${first!.release.schemaVersion}, but differently `
+          + `(was a migration edited after it shipped?). Databases from ${first!.release.id} never get the change:\n    `
+          + differences.join("\n    "));
+      }
+    }
+  });
 }
 
 /** Every older release must refuse the upgraded database and leave it untouched. */
