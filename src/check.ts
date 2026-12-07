@@ -1,12 +1,12 @@
 import { availableParallelism } from "node:os";
-import { copyFileSync, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { loadConfig, releaseModule, type LoadedConfig, type Release } from "./config.ts";
 import type { CrashEvent } from "./crash/instrument.ts";
 import { appFiles, hashDirectory, Scratch, stateOf } from "./files.ts";
-import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures, type FixtureEntry } from "./fixtures.ts";
+import { fixtureReleases, fixturesDirectory, installFixture, readManifest, verifyFixtures, type FixtureEntry } from "./fixtures.ts";
 import { runChild, mapLimit, type ChildOutcome } from "./runtime/node.ts";
 import type { ChildJob } from "./runtime/protocol.ts";
 import { compareStates, healthProblems, type DatabaseState } from "./sqlite/inspect.ts";
@@ -67,7 +67,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   try {
     const upgraded: { fixture: FixtureEntry; golden: string }[] = [];
     for (const fixture of fixtures) {
-      const golden = await checkFixture(context, fixture, join(directory, fixture.file));
+      const golden = await checkFixture(context, fixture, directory);
       if (golden) upgraded.push({ fixture, golden });
     }
     // Only databases that actually went through migrations say anything about them.
@@ -116,14 +116,14 @@ const state = (context: Context, directory: string) => stateOf(context.scratch, 
 const volatile = (context: Context) => context.loaded.config.expect?.volatile ?? [];
 
 /** Upgrade one fixture to the target and run every per-fixture check. Returns the golden directory. */
-async function checkFixture(context: Context, fixture: FixtureEntry, file: string): Promise<string | undefined> {
+async function checkFixture(context: Context, fixture: FixtureEntry, fixturesDir: string): Promise<string | undefined> {
   const { loaded, findings, enabled } = context;
   const target = loaded.target;
   const fixtureRelease = releaseById(loaded, fixture.release);
   const fail = (check: CheckName, message: string) => findings.push({ check, severity: "fail", fixture: fixture.id, message });
 
   const base = context.scratch.directory(fixture.id);
-  copyFileSync(file, join(base, loaded.database));
+  installFixture(fixturesDir, fixture, base, loaded.database);
   const before = state(context, base);
 
   const golden = context.scratch.copy(base, "golden");

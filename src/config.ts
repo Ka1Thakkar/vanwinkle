@@ -44,6 +44,12 @@ export interface Config {
   readonly subject: string;
   /** File name of the database inside its directory. Default `app.sqlite`. */
   readonly database?: string;
+  /**
+   * Other files next to the database that are part of its state, such as a
+   * device identity, by file name. Fixtures capture them when a release writes
+   * them, and every check starts with them in place.
+   */
+  readonly sidecars?: readonly string[];
   /** Oldest first. */
   readonly releases: readonly Release[];
   /** Release id to upgrade to. Default: the last release. */

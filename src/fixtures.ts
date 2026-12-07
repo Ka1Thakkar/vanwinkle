@@ -12,6 +12,8 @@ export interface FixtureEntry {
   readonly file: string;
   readonly sha256: string;
   readonly kind: "seeded";
+  /** Sidecar files captured with the database (see `Config.sidecars`). */
+  readonly sidecars?: readonly { readonly name: string; readonly file: string; readonly sha256: string }[];
   readonly sqliteVersion: string;
   readonly createdAt: string;
 }
@@ -70,12 +72,19 @@ export async function captureFixtures(options: FixtureOptions): Promise<FixtureM
         throw new Error(`Capturing ${id} with ${release.id} failed: ${"message" in result ? result.message : result.status}`);
       }
       checkpoint(dbPath);
-      const temporary = join(directory, `${file}.partial`);
-      copyFileSync(dbPath, temporary);
-      renameSync(temporary, join(directory, file));
+      const sidecars = [];
+      for (const name of loaded.config.sidecars ?? []) {
+        if (!existsSync(join(work, name))) continue;
+        const sidecarFile = `${id}.sidecar.${name}`;
+        if (existsSync(join(directory, sidecarFile))) throw new Error(`${sidecarFile} exists but is not in the manifest; refusing to overwrite it`);
+        freeze(join(work, name), join(directory, sidecarFile));
+        sidecars.push({ name, file: sidecarFile, sha256: sha256File(join(directory, sidecarFile)) });
+      }
+      freeze(dbPath, join(directory, file));
       fixtures.push({
         id, release: release.id, schemaVersion: release.schemaVersion, file,
         sha256: sha256File(join(directory, file)), kind: "seeded",
+        ...(sidecars.length ? { sidecars } : {}),
         sqliteVersion: process.versions.sqlite ?? "unknown", createdAt: new Date().toISOString(),
       });
     }
@@ -88,6 +97,18 @@ export async function captureFixtures(options: FixtureOptions): Promise<FixtureM
     writeFileSync(join(directory, "manifest.json"), `${JSON.stringify(next, null, 2)}\n`);
   }
   return next;
+}
+
+function freeze(source: string, destination: string): void {
+  const temporary = `${destination}.partial`;
+  copyFileSync(source, temporary);
+  renameSync(temporary, destination);
+}
+
+/** Puts a fixture's database and sidecars into an empty directory. */
+export function installFixture(fixturesDir: string, fixture: FixtureEntry, directory: string, database: string): void {
+  copyFileSync(join(fixturesDir, fixture.file), join(directory, database));
+  for (const sidecar of fixture.sidecars ?? []) copyFileSync(join(fixturesDir, sidecar.file), join(directory, sidecar.name));
 }
 
 /** Fold any WAL content into the main file so the fixture is one self-contained file. */
@@ -107,6 +128,11 @@ export async function verifyFixtures(options: FixtureOptions): Promise<string[]>
     const path = join(directory, fixture.file);
     if (!existsSync(path)) problems.push(`${fixture.id}: ${fixture.file} is missing`);
     else if (sha256File(path) !== fixture.sha256) problems.push(`${fixture.id}: hash does not match the manifest (fixtures are frozen)`);
+    for (const sidecar of fixture.sidecars ?? []) {
+      const sidecarPath = join(directory, sidecar.file);
+      if (!existsSync(sidecarPath)) problems.push(`${fixture.id}: sidecar ${sidecar.file} is missing`);
+      else if (sha256File(sidecarPath) !== sidecar.sha256) problems.push(`${fixture.id}: sidecar ${sidecar.name} does not match the manifest (fixtures are frozen)`);
+    }
   }
   for (const release of fixtureReleases(loaded)) {
     if (!manifest.fixtures.some((fixture) => fixture.schemaVersion === release.schemaVersion)) {
