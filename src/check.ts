@@ -6,7 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import { loadConfig, releaseModule, type LoadedConfig, type Release } from "./config.ts";
 import type { CrashEvent } from "./crash/instrument.ts";
 import { appFiles, hashDirectory, Scratch, stateOf } from "./files.ts";
-import { fixtureReleases, fixturesDirectory, installFixture, readManifest, verifyFixtures, type FixtureEntry } from "./fixtures.ts";
+import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures } from "./fixtures.ts";
+import { capturedSubject, fixtureSubject, type UpgradeSubject } from "./subjects.ts";
 import { runChild, mapLimit, type ChildOutcome } from "./runtime/node.ts";
 import { GENERATED_UUID } from "./runtime/determinism.ts";
 import type { ChildJob } from "./runtime/protocol.ts";
@@ -63,12 +64,18 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   for (const problem of await verifyFixtures({ configPath: loaded.path, fixturesDir: directory })) {
     context.findings.push({ check: "fixtures", severity: "fail", fixture: "-", message: problem });
   }
-  const fixtures = readManifest(directory, loaded.config.subject).fixtures
-    .filter((fixture) => fixture.schemaVersion <= loaded.target.schemaVersion);
+  const fixtures: UpgradeSubject[] = readManifest(directory, loaded.config.subject).fixtures
+    .filter((fixture) => fixture.schemaVersion <= loaded.target.schemaVersion)
+    .map((fixture) => fixtureSubject(directory, fixture));
+  const captured = (loaded.config.captured ?? []).map((entry) => capturedSubject(loaded, entry));
+  for (const subject of captured) {
+    for (const problem of subject.problems) context.findings.push({ check: "fixtures", severity: "fail", fixture: subject.id, message: problem });
+  }
+  const subjects = [...fixtures, ...captured.filter((subject) => subject.problems.length === 0)];
   try {
-    const upgraded: { fixture: FixtureEntry; golden: string }[] = [];
-    for (const fixture of fixtures) {
-      const golden = await checkFixture(context, fixture, directory);
+    const upgraded: { fixture: UpgradeSubject; golden: string }[] = [];
+    for (const fixture of subjects) {
+      const golden = await checkFixture(context, fixture);
       if (golden) upgraded.push({ fixture, golden });
     }
     // Only databases that actually went through migrations say anything about them.
@@ -79,11 +86,14 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     if (context.enabled.has("same-version")) await checkSameVersion(context);
   } finally {
     context.scratch.dispose();
+    for (const subject of captured) {
+      for (const problem of subject.verifyUnchanged()) context.findings.push({ check: "fixtures", severity: "fail", fixture: subject.id, message: problem });
+    }
   }
   return {
     subject: loaded.config.subject,
     target: loaded.target.id,
-    fixtures: fixtures.map((fixture) => fixture.id),
+    fixtures: subjects.map((subject) => subject.id),
     findings: context.findings,
     stats: context.stats,
   };
@@ -124,14 +134,14 @@ const acrossRuns = (context: Context) => ({
 });
 
 /** Upgrade one fixture to the target and run every per-fixture check. Returns the golden directory. */
-async function checkFixture(context: Context, fixture: FixtureEntry, fixturesDir: string): Promise<string | undefined> {
+async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<string | undefined> {
   const { loaded, findings, enabled } = context;
   const target = loaded.target;
   const fixtureRelease = releaseById(loaded, fixture.release);
   const fail = (check: CheckName, message: string) => findings.push({ check, severity: "fail", fixture: fixture.id, message });
 
   const base = context.scratch.directory(fixture.id);
-  installFixture(fixturesDir, fixture, base, loaded.database);
+  await fixture.install(base, loaded.database);
   const before = state(context, base);
 
   const golden = context.scratch.copy(base, "golden");
@@ -147,11 +157,11 @@ async function checkFixture(context: Context, fixture: FixtureEntry, fixturesDir
       fail("upgrade", `user_version is ${after.pragmas.userVersion} after upgrading, expected ${target.schemaVersion}`);
     }
     for (const problem of healthProblems(after)) fail("upgrade", problem);
-    for (const problem of invariantFailures(context, golden)) fail("upgrade", problem);
+    for (const problem of invariantFailures(context, golden, fixture.private)) fail("upgrade", problem);
   }
 
   if (enabled.has("preservation")) {
-    const changes = Object.keys(loaded.config.expect?.changes ?? {});
+    const changes = [...Object.keys(loaded.config.expect?.changes ?? {}), ...fixture.changes];
     for (const difference of compareStates(before, after, { schema: false, volatile: volatile(context), ignore: changes })) {
       fail("preservation", difference);
     }
@@ -161,7 +171,7 @@ async function checkFixture(context: Context, fixture: FixtureEntry, fixturesDir
       const was = original.result.status === "ok" ? normalize(original.result.probe, fixtureRelease) : undefined;
       const now = upgraded.result.status === "ok" ? normalize(upgraded.result.probe, target) : undefined;
       if (original.result.status !== "ok") fail("preservation", `${fixtureRelease.id} could not read its own fixture: ${describe(original)}`);
-      else if (!isDeepStrictEqual(was, now)) fail("preservation", `probe output differs: ${fixtureRelease.id} read ${short(was)}, ${target.id} read ${short(now)}`);
+      else if (!isDeepStrictEqual(was, now)) fail("preservation", probeDifference(fixtureRelease.id, was, target.id, now, fixture.private));
     }
   }
 
@@ -200,7 +210,7 @@ async function checkFixture(context: Context, fixture: FixtureEntry, fixturesDir
   return golden;
 }
 
-function invariantFailures(context: Context, directory: string): string[] {
+function invariantFailures(context: Context, directory: string, hidden = false): string[] {
   const invariants = context.loaded.config.invariants ?? [];
   if (!invariants.length) return [];
   const copy = context.scratch.copy(directory, "invariants");
@@ -209,7 +219,8 @@ function invariantFailures(context: Context, directory: string): string[] {
     return invariants.flatMap((invariant) => {
       try {
         const rows = db.prepare(invariant.sql).all();
-        return rows.length ? [`invariant "${invariant.name}" fails for ${rows.length} rows, e.g. ${short(rows[0])}`] : [];
+        if (!rows.length) return [];
+        return [`invariant "${invariant.name}" fails for ${rows.length} rows${hidden ? "" : `, e.g. ${short(rows[0])}`}`];
       } catch (error) {
         return [`invariant "${invariant.name}" could not run: ${(error as Error).message}`];
       }
@@ -219,7 +230,7 @@ function invariantFailures(context: Context, directory: string): string[] {
   }
 }
 
-async function checkFreshEquivalence(context: Context, migrated: readonly { fixture: FixtureEntry; golden: string }[]): Promise<void> {
+async function checkFreshEquivalence(context: Context, migrated: readonly { fixture: UpgradeSubject; golden: string }[]): Promise<void> {
   const { loaded } = context;
   const fresh = context.scratch.directory("fresh");
   const outcome = await open(context, loaded.target, fresh);
@@ -322,7 +333,7 @@ export function selectCrashPoints(events: readonly CrashEvent[], sample: number)
 
 async function checkCrashes(
   context: Context,
-  fixture: FixtureEntry,
+  fixture: UpgradeSubject,
   fixtureRelease: Release,
   base: string,
   golden: string,
@@ -392,6 +403,33 @@ async function checkCrashes(
       add("fail", `${fixtureRelease.id} cannot open the crashed database: ${describe(retreat)}`, point);
     }
   });
+}
+
+/** Where two probe outputs first differ, with the values unless the data is private. */
+function probeDifference(oldId: string, was: unknown, newId: string, now: unknown, hidden: boolean): string {
+  const at = firstDifference(was, now, "");
+  const where = at ? ` at ${at.path || "the top level"}` : "";
+  if (hidden) return `probe output differs${where} (values hidden: private data)`;
+  return at
+    ? `probe output differs${where}: ${oldId} read ${short(at.was)}, ${newId} read ${short(at.now)}`
+    : `probe output differs: ${oldId} read ${short(was)}, ${newId} read ${short(now)}`;
+}
+
+function firstDifference(a: unknown, b: unknown, path: string): { path: string; was: unknown; now: unknown } | undefined {
+  if (isDeepStrictEqual(a, b)) return undefined;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return { path: `${path}.length`, was: a.length, now: b.length };
+    for (let i = 0; i < a.length; i++) {
+      const found = firstDifference(a[i], b[i], `${path}[${i}]`);
+      if (found) return found;
+    }
+  } else if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
+    for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      const found = firstDifference((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], `${path}.${key}`);
+      if (found) return found;
+    }
+  }
+  return { path, was: a, now: b };
 }
 
 function short(value: unknown): string {

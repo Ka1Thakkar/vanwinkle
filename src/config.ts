@@ -34,6 +34,27 @@ export interface Runtime<Module = any, Handle = any> {
   probe?(handle: Handle, release: Release, module: Module): unknown;
 }
 
+/**
+ * A database captured from a real install, such as a copy of your own
+ * library. It stays where it is: vanwinkle opens it read-only, copies it with
+ * SQLite's backup API, and checks afterwards that it did not change.
+ */
+export interface CapturedFixture {
+  readonly id: string;
+  /** Relative to the config file. */
+  readonly path: string;
+  /** The release this database belongs to. Its schema version must match the file's user_version. */
+  readonly release: string;
+  /** Pin the file's SHA-256, so a replaced or modified file is noticed. */
+  readonly sha256?: string;
+  /** Sidecar files to put next to the copy: file name mapped to a path relative to the config file. */
+  readonly sidecars?: Readonly<Record<string, string>>;
+  /** Keep data values out of reports: only counts, names and digests. Default true. */
+  readonly private?: boolean;
+  /** Intended changes for this database only, like `expect.changes`. */
+  readonly changes?: Readonly<Record<string, string>>;
+}
+
 export interface Invariant {
   readonly name: string;
   /** A query that must return zero rows. */
@@ -58,6 +79,8 @@ export interface Config {
   /** How releases refuse a newer database. */
   readonly refusal?: RegExp;
   readonly fixtures?: { readonly dir: string };
+  /** Databases captured from real installs, checked like fixtures. */
+  readonly captured?: readonly CapturedFixture[];
   readonly schema?: {
     /** `exact` compares normalised CREATE statements; `structural` compares columns, indexes and foreign keys. */
     readonly compare?: "exact" | "structural";
