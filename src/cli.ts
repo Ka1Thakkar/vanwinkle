@@ -1,8 +1,10 @@
 #!/usr/bin/env -S node --no-warnings
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { check, CHECKS, type CheckName } from "./check.ts";
 import { captureFixtures, verifyFixtures } from "./fixtures.ts";
+import { importConfig, loadConfig, releaseModule } from "./config.ts";
+import { discoverReleases } from "./releases.ts";
 import { formatReport } from "./report.ts";
 
 const HELP = `vanwinkle: upgrade-path testing for apps that ship a SQLite database
@@ -11,6 +13,8 @@ Usage:
   vanwinkle check [--checks a,b] [--jobs N] [--format tty|json] [--strict]
   vanwinkle fixtures capture
   vanwinkle fixtures verify
+  vanwinkle releases discover   find releases in git history (config.discover)
+  vanwinkle releases build      build every release from git, to check they bundle
 
 Options:
   --config <file>    config file (default ./vanwinkle.config.ts)
@@ -51,6 +55,25 @@ async function main(): Promise<number> {
     for (const problem of problems) console.log(`✗ ${problem}`);
     if (!problems.length) console.log("✓ fixtures intact, one per schema version");
     return problems.length ? 1 : 0;
+  }
+  if (command === "releases" && sub === "discover") {
+    const config = await importConfig(configPath);
+    if (!config.discover) throw new Error("Add a discover section to the config first");
+    const result = discoverReleases(config.discover, dirname(configPath));
+    for (const release of result.releases) {
+      console.log(`${String(release.schemaVersion).padStart(4)}  ${release.id.padEnd(20)} ${release.date.slice(0, 10)}  ${release.subject}`);
+    }
+    for (const line of result.skipped) console.log(`skipped: ${line}`);
+    if (result.changes.length) console.log(`\nChanged since the last discovery:\n  ${result.changes.join("\n  ")}`);
+    console.log(`\nWrote ${result.path}`);
+    return result.changes.some((line) => line.includes("history changed")) ? 1 : 0;
+  }
+  if (command === "releases" && sub === "build") {
+    const loaded = await loadConfig(configPath);
+    for (const release of loaded.config.releases) {
+      console.log(`${release.id.padEnd(20)} ${await releaseModule(loaded, release)}`);
+    }
+    return 0;
   }
   if (command === "check") {
     const checks = values.checks?.split(",").map((name) => name.trim()) as CheckName[] | undefined;

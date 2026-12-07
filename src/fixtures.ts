@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { loadConfig, type LoadedConfig, type Release } from "./config.ts";
+import { loadConfig, releaseModule, type LoadedConfig, type Release } from "./config.ts";
 import { Scratch, sha256File } from "./files.ts";
 import { runChild } from "./runtime/node.ts";
 
@@ -65,7 +65,7 @@ export async function captureFixtures(options: FixtureOptions): Promise<FixtureM
       if (existsSync(join(directory, file))) throw new Error(`${file} exists but is not in the manifest; refusing to overwrite it`);
       const work = scratch.directory("capture");
       const dbPath = join(work, loaded.database);
-      const { result } = await runChild({ configPath: loaded.path, releaseId: release.id, dbPath, workDir: work, op: "seed" });
+      const { result } = await runChild({ configPath: loaded.path, releaseId: release.id, modulePath: await releaseModule(loaded, release), dbPath, workDir: work, op: "seed" });
       if (result.status !== "ok") {
         throw new Error(`Capturing ${id} with ${release.id} failed: ${"message" in result ? result.message : result.status}`);
       }

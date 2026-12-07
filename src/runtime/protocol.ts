@@ -3,6 +3,8 @@ import type { CrashEvent, CrashMode } from "../crash/instrument.ts";
 export interface ChildJob {
   readonly configPath: string;
   readonly releaseId: string;
+  /** The release's database module, already built if it came from git. */
+  readonly modulePath: string;
   readonly dbPath: string;
   readonly workDir: string;
   readonly resultPath: string;

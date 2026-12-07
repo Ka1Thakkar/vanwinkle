@@ -22,12 +22,12 @@ if (job.crash) {
   });
 }
 
-const { loadConfig, releaseModulePath, refusalFor } = await import("../config.ts");
+const { loadConfig, refusalFor } = await import("../config.ts");
 const loaded = await loadConfig(job.configPath);
 const release = loaded.config.releases.find((r) => r.id === job.releaseId);
 if (!release) throw new Error(`Unknown release ${job.releaseId}`);
 const runtime = loaded.config.runtime;
-const module = await import(pathToFileURL(releaseModulePath(loaded, release)).href);
+const module = await import(pathToFileURL(job.modulePath).href);
 
 let handle: unknown;
 try {

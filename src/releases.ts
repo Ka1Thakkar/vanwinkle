@@ -1,0 +1,194 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Release } from "./config.ts";
+import { commitInfo, commitsTouching, resolveCommit, showFile, type CommitInfo } from "./git.ts";
+import type { GitSource } from "./materialize.ts";
+
+/**
+ * Finds releases in git history for subjects without release tags: for each
+ * schema version, the first commit whose migrations file declares it. That
+ * commit writes the fixture for that version.
+ */
+export interface DiscoverConfig {
+  /**
+   * Histories to scan, oldest first. A later history may pick up where an
+   * earlier one stops, for example a project that moved to a fresh public repo.
+   */
+  readonly sources: readonly {
+    readonly repo: string;
+    readonly ref: string;
+    /** Overrides the top-level `firstParent` for this history. */
+    readonly firstParent?: boolean;
+  }[];
+  /** The file whose history defines the schema versions, relative to the repository root. */
+  readonly file: string;
+  /** Reads the schema version from the file: the largest first capture group. Default `version: N`. */
+  readonly pattern?: RegExp;
+  /**
+   * Follow only the first parent, so a merged branch counts when it lands, not
+   * at its work-in-progress commits. Default true. Turn it off for a history
+   * that was merged as one big branch.
+   */
+  readonly firstParent?: boolean;
+  /** Output file, relative to the config file. Default `releases.json`. */
+  readonly out?: string;
+}
+
+export interface DiscoveredRelease {
+  readonly id: string;
+  readonly schemaVersion: number;
+  /** Relative to the releases file. */
+  readonly repo: string;
+  readonly commit: string;
+  readonly date: string;
+  readonly subject: string;
+  /**
+   * `introduces`: the first commit with this schema version; it writes the fixture.
+   * `last`: the last commit at this version, when the file changed after it was introduced.
+   * `head`: the tip of the last source, the release being tested.
+   */
+  readonly role: "introduces" | "last" | "head";
+}
+
+export interface ReleasesFile {
+  readonly file: string;
+  readonly releases: readonly DiscoveredRelease[];
+}
+
+export interface DiscoveryResult {
+  readonly path: string;
+  readonly releases: readonly DiscoveredRelease[];
+  /** Human-readable differences from the previous file, if there was one. */
+  readonly changes: readonly string[];
+  /** Commits whose schema version went backwards (reverts). They are skipped. */
+  readonly skipped: readonly string[];
+}
+
+const DEFAULT_PATTERN = /\bversion\s*:\s*(\d+)/g;
+
+export function schemaVersionIn(text: string, pattern: RegExp = DEFAULT_PATTERN): number | undefined {
+  const global = pattern.global ? pattern : new RegExp(pattern.source, `${pattern.flags}g`);
+  let max: number | undefined;
+  for (const match of text.matchAll(global)) {
+    const value = Number(match[1]);
+    if (Number.isSafeInteger(value) && (max === undefined || value > max)) max = value;
+  }
+  return max;
+}
+
+export function discoverReleases(discover: DiscoverConfig, configDirectory: string): DiscoveryResult {
+  if (!discover.sources.length) throw new Error("discover.sources is empty");
+  const out = resolve(configDirectory, discover.out ?? "releases.json");
+  const relativeRepo = (repo: string) => relative(dirname(out), repo) || ".";
+  const releases: DiscoveredRelease[] = [];
+  const skipped: string[] = [];
+  let highest = -Infinity;
+  let last: { repo: string; commit: string; version: number } | undefined;
+  // The newest commit at the current highest version whose file differs from
+  // the introducing commit's. Migrations edited after they were introduced
+  // show up as a second release at the same version.
+  let introducedText: string | undefined;
+  let edited: { repo: string; info: CommitInfo } | undefined;
+  const flushEdited = () => {
+    if (!edited) return;
+    releases.push({
+      id: `v${highest}-last@${edited.info.commit.slice(0, 7)}`, schemaVersion: highest, repo: relativeRepo(edited.repo),
+      commit: edited.info.commit, date: edited.info.date, subject: edited.info.subject, role: "last",
+    });
+    edited = undefined;
+  };
+
+  for (const source of discover.sources) {
+    const repo = resolve(configDirectory, source.repo);
+    for (const info of commitsTouching(repo, source.ref, discover.file, source.firstParent ?? discover.firstParent ?? true)) {
+      const text = showFile(repo, info.commit, discover.file);
+      const version = text === undefined ? undefined : schemaVersionIn(text, discover.pattern);
+      if (version === undefined) continue;
+      if (version < highest) {
+        skipped.push(`${info.commit.slice(0, 12)} (${source.repo}) declares schema ${version} after ${highest} was introduced: ${info.subject}`);
+        continue;
+      }
+      if (version > highest) {
+        flushEdited();
+        releases.push({
+          id: `v${version}@${info.commit.slice(0, 7)}`, schemaVersion: version, repo: relativeRepo(repo),
+          commit: info.commit, date: info.date, subject: info.subject, role: "introduces",
+        });
+        highest = version;
+        introducedText = text;
+      } else if (text !== introducedText) {
+        // Kept even if a later commit restores the original: databases from
+        // this commit exist either way.
+        edited = { repo, info };
+      }
+    }
+    const tip = resolveCommit(repo, source.ref);
+    const tipText = showFile(repo, tip, discover.file);
+    const tipVersion = tipText === undefined ? undefined : schemaVersionIn(tipText, discover.pattern);
+    if (tipVersion !== undefined) last = { repo, commit: tip, version: tipVersion };
+  }
+  // For the newest version, the head release stands in for its last edit.
+  if (!(last && last.version === highest && last.commit !== releases.at(-1)?.commit)) flushEdited();
+  if (!releases.length) throw new Error(`No schema versions found in the history of ${discover.file}`);
+
+  // The target is what ships next: the tip of the newest history.
+  if (last && last.commit !== releases.at(-1)!.commit) {
+    if (last.version < highest) throw new Error(`The tip of the last source declares schema ${last.version}, below ${highest}`);
+    const info = commitInfo(last.repo, last.commit);
+    releases.push({
+      id: `head@${last.commit.slice(0, 7)}`, schemaVersion: last.version, repo: relativeRepo(last.repo),
+      commit: last.commit, date: info.date, subject: info.subject, role: "head",
+    });
+  }
+
+  const previous = existsSync(out) ? (JSON.parse(readFileSync(out, "utf8")) as ReleasesFile) : undefined;
+  const changes = previous ? diffReleases(previous.releases, releases) : [];
+  const next: ReleasesFile = { file: discover.file, releases };
+  writeFileSync(out, `${JSON.stringify(next, null, 2)}\n`);
+  return { path: out, releases, changes, skipped };
+}
+
+function diffReleases(before: readonly DiscoveredRelease[], after: readonly DiscoveredRelease[]): string[] {
+  const changes: string[] = [];
+  const key = (r: DiscoveredRelease) => `${r.role}:${r.schemaVersion}`;
+  const old = new Map(before.map((r) => [key(r), r]));
+  for (const release of after) {
+    const was = old.get(key(release));
+    old.delete(key(release));
+    if (!was) changes.push(`+ ${release.id} (schema ${release.schemaVersion})`);
+    else if (was.commit !== release.commit) {
+      changes.push(`~ schema ${release.schemaVersion} ${release.role}: ${was.commit.slice(0, 12)} → ${release.commit.slice(0, 12)}${release.role === "introduces" ? " (history changed: its fixture was written by a different commit)" : ""}`);
+    }
+  }
+  for (const release of old.values()) changes.push(`- ${release.id} (schema ${release.schemaVersion})`);
+  return changes;
+}
+
+export type BuildOptions = Omit<GitSource, "repo" | "commit">;
+
+/**
+ * Turns a releases file into config releases. Use it from a config file:
+ *
+ *   releases: gitReleases(new URL("./releases.json", import.meta.url), { entry: "packages/storage/src/index.ts" })
+ *
+ * A missing file gives no releases, so `vanwinkle releases discover` can run first.
+ */
+export function gitReleases(
+  file: string | URL,
+  build: BuildOptions | ((release: DiscoveredRelease) => BuildOptions & { readonly options?: unknown }),
+): Release[] {
+  const path = file instanceof URL ? fileURLToPath(file) : file;
+  if (!isAbsolute(path)) throw new Error("gitReleases needs an absolute path or a file URL (use new URL(..., import.meta.url))");
+  if (!existsSync(path)) return [];
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as ReleasesFile;
+  return parsed.releases.map((release) => {
+    const { options, ...buildOptions } = typeof build === "function" ? build(release) : { ...build, options: undefined };
+    return {
+      id: release.id,
+      schemaVersion: release.schemaVersion,
+      source: { ...buildOptions, repo: resolve(dirname(path), release.repo), commit: release.commit },
+      ...(options === undefined ? {} : { options }),
+    };
+  });
+}

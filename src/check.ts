@@ -3,7 +3,7 @@ import { copyFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
-import { loadConfig, type LoadedConfig, type Release } from "./config.ts";
+import { loadConfig, releaseModule, type LoadedConfig, type Release } from "./config.ts";
 import type { CrashEvent } from "./crash/instrument.ts";
 import { appFiles, hashDirectory, Scratch, stateOf } from "./files.ts";
 import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures, type FixtureEntry } from "./fixtures.ts";
@@ -100,6 +100,7 @@ async function open(context: Context, release: Release, directory: string, extra
   return runChild({
     configPath: context.loaded.path,
     releaseId: release.id,
+    modulePath: await releaseModule(context.loaded, release),
     dbPath: join(directory, context.loaded.database),
     workDir: directory,
     op: "open",

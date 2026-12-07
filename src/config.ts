@@ -1,5 +1,7 @@
 import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import type { GitSource } from "./materialize.ts";
+import type { DiscoverConfig } from "./releases.ts";
 
 /** A shipped (or candidate) build of the subject. */
 export interface Release {
@@ -7,7 +9,9 @@ export interface Release {
   /** The schema version this release writes. Several releases may share one. */
   readonly schemaVersion: number;
   /** Module that holds this release's database code, relative to the config file. */
-  readonly module: string;
+  readonly module?: string;
+  /** Build this release from a git commit instead (see `gitReleases`). Exactly one of `module` and `source`. */
+  readonly source?: GitSource;
   /** Free-form data handed to the runtime, for example build options. */
   readonly options?: unknown;
   /** How this release refuses a database it is too old for. Overrides `Config.refusal`. */
@@ -60,6 +64,10 @@ export interface Config {
   };
   readonly normalizeProbe?: (output: unknown, release: Release) => unknown;
   readonly invariants?: readonly Invariant[];
+  /** How `vanwinkle releases discover` finds releases in git history. */
+  readonly discover?: DiscoverConfig;
+  /** Where built releases are cached. Default `$XDG_CACHE_HOME/vanwinkle` or `~/.cache/vanwinkle`. */
+  readonly cacheDir?: string;
   readonly crash?: {
     /** In-transaction crash points sampled per transaction (they should all roll back). Default 3. */
     readonly sampleInTransaction?: number;
@@ -80,14 +88,16 @@ export interface LoadedConfig {
 
 export async function loadConfig(path: string): Promise<LoadedConfig> {
   const absolute = resolve(path);
-  const imported = (await import(pathToFileURL(absolute).href)) as { default?: Config };
-  const config = imported.default;
-  if (!config || !Array.isArray(config.releases) || config.releases.length === 0) {
-    throw new Error(`${path} must export default defineConfig({ releases: [...], ... })`);
+  const config = await importConfig(absolute);
+  if (config.releases.length === 0) {
+    throw new Error(config.discover
+      ? `${path} has no releases yet; run vanwinkle releases discover`
+      : `${path} must list at least one release`);
   }
   const ids = new Set<string>();
   let previous = -Infinity;
   for (const release of config.releases) {
+    if (!release.module === !release.source) throw new Error(`Release ${release.id} needs exactly one of module and source`);
     if (ids.has(release.id)) throw new Error(`Duplicate release id ${release.id}`);
     ids.add(release.id);
     if (!Number.isSafeInteger(release.schemaVersion) || release.schemaVersion < previous) {
@@ -108,8 +118,40 @@ export async function loadConfig(path: string): Promise<LoadedConfig> {
   };
 }
 
-export function releaseModulePath(loaded: LoadedConfig, release: Release): string {
-  return isAbsolute(release.module) ? release.module : resolve(loaded.directory, release.module);
+/** Imports a config file without requiring releases (for discovery). */
+export async function importConfig(absolute: string): Promise<Config> {
+  const imported = (await import(pathToFileURL(absolute).href)) as { default?: Config };
+  const config = imported.default;
+  if (!config || !Array.isArray(config.releases)) {
+    throw new Error(`${absolute} must export default defineConfig({ releases: [...], ... })`);
+  }
+  return config;
+}
+
+const built = new WeakMap<LoadedConfig, Map<string, Promise<string>>>();
+
+/**
+ * The path of the module that holds a release's database code, building it
+ * from git first when the release has a `source`. Builds are cached on disk
+ * and shared within a run, so call this in the parent process, before
+ * starting release processes.
+ */
+export function releaseModule(loaded: LoadedConfig, release: Release): Promise<string> {
+  if (release.module) {
+    return Promise.resolve(isAbsolute(release.module) ? release.module : resolve(loaded.directory, release.module));
+  }
+  let cache = built.get(loaded);
+  if (!cache) built.set(loaded, (cache = new Map()));
+  let path = cache.get(release.id);
+  if (!path) {
+    // Imported lazily: release processes load this file too and never build.
+    path = import("./materialize.ts").then(({ defaultCacheDirectory, materialize }) => {
+      const cacheDirectory = loaded.config.cacheDir ? resolve(loaded.directory, loaded.config.cacheDir) : defaultCacheDirectory();
+      return materialize(release.source!, loaded.directory, cacheDirectory);
+    });
+    cache.set(release.id, path);
+  }
+  return path;
 }
 
 export function refusalFor(loaded: LoadedConfig, release: Release): RegExp | undefined {
