@@ -1,0 +1,4 @@
+export { defineConfig, loadConfig, type Config, type Invariant, type Release, type Runtime } from "./config.ts";
+export { captureFixtures, verifyFixtures, type FixtureEntry, type FixtureManifest } from "./fixtures.ts";
+export { check, CHECKS, type CheckName, type CheckReport, type Finding } from "./check.ts";
+export { compareStates, readState, type DatabaseState } from "./sqlite/inspect.ts";

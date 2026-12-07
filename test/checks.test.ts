@@ -1,0 +1,59 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, it } from "node:test";
+import { captureFixtures, check, type Finding, type CheckName } from "../src/index.ts";
+
+const configs = join(import.meta.dirname, "subject/configs");
+const scratch: string[] = [];
+after(() => { for (const directory of scratch) rmSync(directory, { recursive: true, force: true }); });
+
+async function run(variant: string, checks?: CheckName[]): Promise<readonly Finding[]> {
+  const fixturesDir = mkdtempSync(join(tmpdir(), `vanwinkle-${variant}-`));
+  scratch.push(fixturesDir);
+  const configPath = join(configs, `${variant}.config.ts`);
+  await captureFixtures({ configPath, fixturesDir });
+  const report = await check({ configPath, fixturesDir, checks });
+  return report.findings;
+}
+
+const failures = (findings: readonly Finding[], name?: CheckName) =>
+  findings.filter((finding) => finding.severity === "fail" && (!name || finding.check === name));
+const describeAll = (findings: readonly Finding[]) => findings.map((f) => `${f.severity} ${f.check} ${f.fixture}: ${f.message}`).join("\n");
+
+describe("checks against the synthetic notes app", { concurrency: true }, () => {
+  it("passes a correct app on every check", async () => {
+    const findings = await run("good");
+    assert.deepEqual(findings, [], describeAll(findings));
+  });
+
+  it("preservation catches a migration that loses a column's data", async () => {
+    const findings = await run("droppinned", ["upgrade", "preservation"]);
+    const failed = failures(findings, "preservation");
+    assert.ok(failed.some((f) => f.fixture === "schema-2" && /notes\.pinned|notes/.test(f.message)), describeAll(findings));
+    assert.equal(failures(findings, "upgrade").length, 0, describeAll(findings));
+  });
+
+  it("fresh-equivalence catches a fresh-install schema that differs from the upgraded one", async () => {
+    const findings = await run("freshschema", ["fresh-equivalence"]);
+    assert.ok(failures(findings, "fresh-equivalence").some((f) => /notes_pinned/.test(f.message)), describeAll(findings));
+  });
+
+  it("retreat catches an old release that opens a newer database", async () => {
+    const findings = await run("norefuse", ["retreat"]);
+    assert.ok(failures(findings, "retreat").some((f) => /r1|r2/.test(f.message)), describeAll(findings));
+  });
+
+  it("crash catches a non-transactional migration runner", async () => {
+    const findings = await run("autocommit", ["crash"]);
+    assert.ok(failures(findings, "crash").length > 0, describeAll(findings));
+  });
+
+  it("crash reports leftover files from an interrupted backup as a warning, not a failure", async () => {
+    const findings = await run("backup", ["crash"]);
+    assert.equal(failures(findings).length, 0, describeAll(findings));
+    assert.ok(findings.some((f) => f.severity === "warn" && /\.tmp/.test(f.message)), describeAll(findings));
+    assert.ok(!findings.some((f) => /drifted|not reached/.test(f.message)), describeAll(findings));
+  });
+});

@@ -1,0 +1,351 @@
+import { availableParallelism } from "node:os";
+import { copyFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { DatabaseSync } from "node:sqlite";
+import { loadConfig, type LoadedConfig, type Release } from "./config.ts";
+import type { CrashEvent } from "./crash/instrument.ts";
+import { appFiles, hashDirectory, Scratch, stateOf } from "./files.ts";
+import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures, type FixtureEntry } from "./fixtures.ts";
+import { runChild, mapLimit, type ChildOutcome } from "./runtime/node.ts";
+import type { ChildJob } from "./runtime/protocol.ts";
+import { compareStates, healthProblems, type DatabaseState } from "./sqlite/inspect.ts";
+
+export const CHECKS = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "retreat", "crash"] as const;
+export type CheckName = (typeof CHECKS)[number];
+
+export interface Finding {
+  readonly check: CheckName | "fixtures";
+  readonly severity: "fail" | "warn";
+  /** Fixture id, or `target` for checks on the target alone. */
+  readonly fixture: string;
+  readonly message: string;
+  /** For crash findings: the crash point. */
+  readonly point?: { readonly index: number; readonly label: string };
+}
+
+export interface CheckReport {
+  readonly subject: string;
+  readonly target: string;
+  readonly fixtures: readonly string[];
+  readonly findings: readonly Finding[];
+  readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number };
+}
+
+export interface CheckOptions {
+  readonly configPath: string;
+  readonly fixturesDir?: string;
+  readonly checks?: readonly CheckName[];
+  readonly jobs?: number;
+}
+
+interface Context {
+  readonly loaded: LoadedConfig;
+  readonly scratch: Scratch;
+  readonly findings: Finding[];
+  readonly enabled: ReadonlySet<CheckName>;
+  readonly jobs: number;
+  readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number };
+}
+
+export async function check(options: CheckOptions): Promise<CheckReport> {
+  const loaded = await loadConfig(options.configPath);
+  const directory = fixturesDirectory(loaded, options.fixturesDir);
+  const context: Context = {
+    loaded,
+    scratch: new Scratch(),
+    findings: [],
+    enabled: new Set(options.checks ?? CHECKS),
+    jobs: options.jobs ?? Math.max(2, availableParallelism() - 1),
+    stats: { crashPoints: 0, distinctCrashStates: 0, releaseRuns: 0 },
+  };
+  for (const problem of await verifyFixtures({ configPath: loaded.path, fixturesDir: directory })) {
+    context.findings.push({ check: "fixtures", severity: "fail", fixture: "-", message: problem });
+  }
+  const fixtures = readManifest(directory, loaded.config.subject).fixtures
+    .filter((fixture) => fixture.schemaVersion <= loaded.target.schemaVersion);
+  try {
+    const upgraded: { fixture: FixtureEntry; golden: string }[] = [];
+    for (const fixture of fixtures) {
+      const golden = await checkFixture(context, fixture, join(directory, fixture.file));
+      if (golden) upgraded.push({ fixture, golden });
+    }
+    // Only databases that actually went through migrations say anything about them.
+    const migrated = upgraded.filter(({ fixture }) => fixture.schemaVersion < loaded.target.schemaVersion);
+    if (context.enabled.has("fresh-equivalence") && migrated.length) await checkFreshEquivalence(context, migrated);
+    const newest = (migrated.at(-1) ?? upgraded.at(-1))?.golden;
+    if (context.enabled.has("retreat") && newest) await checkRetreat(context, newest);
+  } finally {
+    context.scratch.dispose();
+  }
+  return {
+    subject: loaded.config.subject,
+    target: loaded.target.id,
+    fixtures: fixtures.map((fixture) => fixture.id),
+    findings: context.findings,
+    stats: context.stats,
+  };
+}
+
+// ---------------------------------------------------------------------------
+
+function releaseById(loaded: LoadedConfig, id: string): Release {
+  const release = loaded.config.releases.find((r) => r.id === id);
+  if (!release) throw new Error(`Fixture written by unknown release ${id}`);
+  return release;
+}
+
+async function open(context: Context, release: Release, directory: string, extra: Partial<ChildJob> = {}): Promise<ChildOutcome> {
+  context.stats.releaseRuns++;
+  return runChild({
+    configPath: context.loaded.path,
+    releaseId: release.id,
+    dbPath: join(directory, context.loaded.database),
+    workDir: directory,
+    op: "open",
+    ...extra,
+  });
+}
+
+const describe = (outcome: ChildOutcome) =>
+  "message" in outcome.result ? `${outcome.result.status}: ${outcome.result.message}` : outcome.result.status;
+
+const state = (context: Context, directory: string) => stateOf(context.scratch, directory, context.loaded.database);
+
+const volatile = (context: Context) => context.loaded.config.expect?.volatile ?? [];
+
+/** Upgrade one fixture to the target and run every per-fixture check. Returns the golden directory. */
+async function checkFixture(context: Context, fixture: FixtureEntry, file: string): Promise<string | undefined> {
+  const { loaded, findings, enabled } = context;
+  const target = loaded.target;
+  const fixtureRelease = releaseById(loaded, fixture.release);
+  const fail = (check: CheckName, message: string) => findings.push({ check, severity: "fail", fixture: fixture.id, message });
+
+  const base = context.scratch.directory(fixture.id);
+  copyFileSync(file, join(base, loaded.database));
+  const before = state(context, base);
+
+  const golden = context.scratch.copy(base, "golden");
+  const upgraded = await open(context, target, golden, { probe: true });
+  if (upgraded.result.status !== "ok") {
+    fail("upgrade", `${target.id} could not open it: ${describe(upgraded)}`);
+    return undefined;
+  }
+  const after = state(context, golden);
+
+  if (enabled.has("upgrade")) {
+    if (after.pragmas.userVersion !== target.schemaVersion) {
+      fail("upgrade", `user_version is ${after.pragmas.userVersion} after upgrading, expected ${target.schemaVersion}`);
+    }
+    for (const problem of healthProblems(after)) fail("upgrade", problem);
+    for (const problem of invariantFailures(context, golden)) fail("upgrade", problem);
+  }
+
+  if (enabled.has("preservation")) {
+    const changes = Object.keys(loaded.config.expect?.changes ?? {});
+    for (const difference of compareStates(before, after, { schema: false, volatile: volatile(context), ignore: changes })) {
+      fail("preservation", difference);
+    }
+    if (loaded.config.runtime.probe) {
+      const original = await open(context, fixtureRelease, context.scratch.copy(base, "probe"), { probe: true });
+      const normalize = loaded.config.normalizeProbe ?? ((output: unknown) => output);
+      const was = original.result.status === "ok" ? normalize(original.result.probe, fixtureRelease) : undefined;
+      const now = upgraded.result.status === "ok" ? normalize(upgraded.result.probe, target) : undefined;
+      if (original.result.status !== "ok") fail("preservation", `${fixtureRelease.id} could not read its own fixture: ${describe(original)}`);
+      else if (!isDeepStrictEqual(was, now)) fail("preservation", `probe output differs: ${fixtureRelease.id} read ${short(was)}, ${target.id} read ${short(now)}`);
+    }
+  }
+
+  if (enabled.has("reopen")) {
+    const again = context.scratch.copy(golden, "reopen");
+    const reopened = await open(context, target, again);
+    if (reopened.result.status !== "ok") fail("reopen", `${target.id} could not reopen its own upgrade: ${describe(reopened)}`);
+    else for (const difference of compareStates(after, state(context, again), { volatile: volatile(context) })) {
+      fail("reopen", `reopening changed the database: ${difference}`);
+    }
+  }
+
+  if (enabled.has("path-independence")) {
+    const steps = fixtureReleases(loaded).filter((r) => r.schemaVersion > fixture.schemaVersion && r.schemaVersion < target.schemaVersion);
+    if (steps.length) {
+      const stepwise = context.scratch.copy(base, "stepwise");
+      let broken = false;
+      for (const step of [...steps, target]) {
+        const outcome = await open(context, step, stepwise);
+        if (outcome.result.status !== "ok") {
+          fail("path-independence", `stepping through ${step.id} failed: ${describe(outcome)}`);
+          broken = true;
+          break;
+        }
+      }
+      if (!broken) {
+        const route = [fixture.release, ...steps.map((s) => s.id), target.id].join(" → ");
+        for (const difference of compareStates(after, state(context, stepwise), { volatile: volatile(context) })) {
+          fail("path-independence", `${route} differs from ${fixture.release} → ${target.id}: ${difference}`);
+        }
+      }
+    }
+  }
+
+  if (enabled.has("crash")) await checkCrashes(context, fixture, fixtureRelease, base, golden, after);
+  return golden;
+}
+
+function invariantFailures(context: Context, directory: string): string[] {
+  const invariants = context.loaded.config.invariants ?? [];
+  if (!invariants.length) return [];
+  const copy = context.scratch.copy(directory, "invariants");
+  const db = new DatabaseSync(join(copy, context.loaded.database));
+  try {
+    return invariants.flatMap((invariant) => {
+      try {
+        const rows = db.prepare(invariant.sql).all();
+        return rows.length ? [`invariant "${invariant.name}" fails for ${rows.length} rows, e.g. ${short(rows[0])}`] : [];
+      } catch (error) {
+        return [`invariant "${invariant.name}" could not run: ${(error as Error).message}`];
+      }
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function checkFreshEquivalence(context: Context, migrated: readonly { fixture: FixtureEntry; golden: string }[]): Promise<void> {
+  const { loaded } = context;
+  const fresh = context.scratch.directory("fresh");
+  const outcome = await open(context, loaded.target, fresh);
+  const fail = (fixture: string, message: string) => context.findings.push({ check: "fresh-equivalence", severity: "fail", fixture, message });
+  if (outcome.result.status !== "ok") return void fail("target", `${loaded.target.id} could not create a new database: ${describe(outcome)}`);
+  if (!existsSync(join(fresh, loaded.database))) return void fail("target", `${loaded.target.id} did not create ${loaded.database}`);
+  const schema = loaded.config.schema?.compare ?? "exact";
+  const freshState = state(context, fresh);
+  for (const { fixture, golden } of migrated) {
+    for (const difference of compareStates(freshState, state(context, golden), { schema, data: false })) {
+      fail(fixture.id, `the upgraded database differs from a fresh install: ${difference}`);
+    }
+  }
+}
+
+/** Every older release must refuse the upgraded database and leave it untouched. */
+async function checkRetreat(context: Context, golden: string): Promise<void> {
+  const { loaded } = context;
+  const original = state(context, golden);
+  const older = loaded.config.releases.filter((r) => r.schemaVersion < loaded.target.schemaVersion);
+  const results = await mapLimit(older, context.jobs, async (release) => {
+    const copy = context.scratch.copy(golden, "retreat");
+    return { release, copy, outcome: await open(context, release, copy) };
+  });
+  for (const { release, copy, outcome } of results) {
+    const add = (severity: Finding["severity"], message: string) =>
+      context.findings.push({ check: "retreat", severity, fixture: "target", message: `${release.id}: ${message}` });
+    const status = outcome.result.status;
+    if (status === "ok" && !release.opensNewer) {
+      add("fail", `opened a schema-${loaded.target.schemaVersion} database without refusing (it only knows schema ${release.schemaVersion})`);
+    } else if (status === "error" || status === "crashed") {
+      add("warn", `failed with an error that does not match the refusal pattern: ${describe(outcome)}`);
+    }
+    if (status !== "ok" || !release.opensNewer) {
+      for (const difference of compareStates(original, state(context, copy), {})) add("fail", `changed the newer database: ${difference}`);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Crash: Stage A logical crash points.
+
+/** Out-of-transaction events and fs/close events always; a sample of in-transaction ones. */
+export function selectCrashPoints(events: readonly CrashEvent[], sample: number): CrashEvent[] {
+  const chosen = new Set<number>();
+  let run: CrashEvent[] = [];
+  const flush = () => {
+    if (!run.length) return;
+    const picks = sample <= 0 ? [] : sample === 1 ? [0] : Array.from({ length: sample }, (_, i) => Math.round((i * (run.length - 1)) / (sample - 1)));
+    for (const pick of picks) chosen.add(run[pick]!.index);
+    run = [];
+  };
+  for (const event of events) {
+    if (event.inTransaction && event.kind !== "fs") run.push(event);
+    else { flush(); chosen.add(event.index); }
+  }
+  flush();
+  return events.filter((event) => chosen.has(event.index));
+}
+
+async function checkCrashes(
+  context: Context,
+  fixture: FixtureEntry,
+  fixtureRelease: Release,
+  base: string,
+  golden: string,
+  goldenState: DatabaseState,
+): Promise<void> {
+  const { loaded, findings } = context;
+  const target = loaded.target;
+  const add = (severity: Finding["severity"], message: string, point?: CrashEvent): void => {
+    findings.push({ check: "crash", severity, fixture: fixture.id, message, point: point && { index: point.index, label: point.label } });
+  };
+
+  const record = await open(context, target, context.scratch.copy(base, "record"), { crash: { mode: "record" } });
+  if (record.result.status !== "ok" || !record.result.events) return add("fail", `recording the upgrade failed: ${describe(record)}`);
+  const points = selectCrashPoints(record.result.events, loaded.config.crash?.sampleInTransaction ?? 3);
+  context.stats.crashPoints += points.length;
+
+  // What the old release sees when it opens its own fixture normally.
+  const retreatBaseline = context.scratch.copy(base, "retreat-baseline");
+  const baselineOutcome = await open(context, fixtureRelease, retreatBaseline);
+  const baselineState = baselineOutcome.result.status === "ok" ? state(context, retreatBaseline) : undefined;
+  const goldenFiles = appFiles(golden, loaded.database);
+  const seen = new Set<string>();
+
+  await mapLimit(points, context.jobs, async (point) => {
+    const crashed = context.scratch.copy(base, `crash-${point.index}`);
+    const killed = await open(context, target, crashed, { crash: { mode: "kill", at: point.index } });
+    if (killed.result.status !== "killed" || killed.signal !== "SIGKILL") {
+      return add("warn", `crash point was not reached; the upgrade may not be deterministic (${describe(killed)})`, point);
+    }
+    if (killed.result.event.label !== point.label) {
+      add("warn", `crash point drifted: recorded "${point.label}", killed at "${killed.result.event.label}"`, point);
+    }
+    const key = hashDirectory(crashed);
+    if (seen.has(key)) return;
+    seen.add(key);
+    context.stats.distinctCrashStates++;
+    const crashedState = state(context, crashed);
+
+    // Recovery: the target must finish the job and end up exactly where an uninterrupted upgrade does.
+    const recovered = context.scratch.copy(crashed, "recover");
+    const recovery = await open(context, target, recovered);
+    if (recovery.result.status !== "ok") {
+      add("fail", `after a crash, ${target.id} cannot open the database: ${describe(recovery)}`, point);
+    } else {
+      for (const difference of compareStates(goldenState, state(context, recovered), { volatile: volatile(context) })) {
+        add("fail", `after a crash and reopen, the database differs from an uninterrupted upgrade: ${difference}`, point);
+      }
+      const litter = appFiles(recovered, loaded.database).filter((name) => !goldenFiles.includes(name));
+      if (litter.length) add("warn", `files left behind after recovery: ${litter.join(", ")}`, point);
+    }
+
+    // Retreat: the user goes back to the release they had. It must refuse cleanly or see its own data intact.
+    const retreated = context.scratch.copy(crashed, "crash-retreat");
+    const retreat = await open(context, fixtureRelease, retreated);
+    const now = () => state(context, retreated);
+    if (retreat.result.status === "refused") {
+      for (const difference of compareStates(crashedState, now(), {})) {
+        add("fail", `${fixtureRelease.id} refused the crashed database but changed it: ${difference}`, point);
+      }
+    } else if (retreat.result.status === "ok") {
+      if (baselineState) {
+        for (const difference of compareStates(baselineState, now(), { volatile: volatile(context) })) {
+          add("fail", `${fixtureRelease.id} opened the crashed database but sees different data: ${difference}`, point);
+        }
+      }
+    } else {
+      add("fail", `${fixtureRelease.id} cannot open the crashed database: ${describe(retreat)}`, point);
+    }
+  });
+}
+
+function short(value: unknown): string {
+  const text = JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? v.toString() : v)) ?? String(value);
+  return text.length > 160 ? `${text.slice(0, 157)}...` : text;
+}
