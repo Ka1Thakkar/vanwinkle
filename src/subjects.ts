@@ -1,6 +1,6 @@
-import { copyFileSync, existsSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { backup, DatabaseSync } from "node:sqlite";
 import type { CapturedFixture, LoadedConfig } from "./config.ts";
 import { sha256File } from "./files.ts";
@@ -48,16 +48,16 @@ function fingerprint(path: string): string {
 }
 
 /**
- * Opens the source without writing next to it. Even a read-only open of a
- * WAL database creates -wal and -shm files, so without WAL content the file
- * is opened as immutable. With WAL content a plain read-only open is needed
- * to see it; its -wal and -shm files exist already.
+ * Copies the database and any journal content into `directory` without
+ * opening the original with SQLite. Even a read-only SQLite open can create
+ * or update -wal and -shm files next to the source, so SQLite only ever sees
+ * the copy, where it recovers the journal itself.
  */
-function openSource(path: string): DatabaseSync {
-  if (hasContent(`${path}-wal`)) return new DatabaseSync(path, { readOnly: true });
-  const url = pathToFileURL(path);
-  url.searchParams.set("immutable", "1");
-  return new DatabaseSync(url, { readOnly: true });
+function copySource(path: string, directory: string, database: string): string {
+  const copy = join(directory, database);
+  copyFileSync(path, copy);
+  for (const suffix of ["-wal", "-journal"]) if (hasContent(path + suffix)) copyFileSync(path + suffix, copy + suffix);
+  return copy;
 }
 
 export function capturedSubject(loaded: LoadedConfig, captured: CapturedFixture): CapturedSubject {
@@ -86,11 +86,17 @@ export function capturedSubject(loaded: LoadedConfig, captured: CapturedFixture)
     changes: Object.keys(captured.changes ?? {}),
     problems,
     async install(directory, database) {
-      const source = openSource(path);
+      // Recover the copied journal into one self-contained file, as fixtures are.
+      const staging = mkdtempSync(join(tmpdir(), "vanwinkle-captured-"));
       try {
-        await backup(source, join(directory, database));
+        const source = new DatabaseSync(copySource(path, staging, database));
+        try {
+          await backup(source, join(directory, database));
+        } finally {
+          source.close();
+        }
       } finally {
-        source.close();
+        rmSync(staging, { recursive: true, force: true });
       }
       for (const [name, sidecar] of sidecars) copyFileSync(sidecar, join(directory, name));
     },
@@ -99,10 +105,15 @@ export function capturedSubject(loaded: LoadedConfig, captured: CapturedFixture)
 }
 
 function readUserVersion(path: string): number {
-  const db = openSource(path);
+  const staging = mkdtempSync(join(tmpdir(), "vanwinkle-captured-"));
   try {
-    return Number((db.prepare("PRAGMA user_version").get() as { user_version: number | bigint }).user_version);
+    const db = new DatabaseSync(copySource(path, staging, "copy.sqlite"));
+    try {
+      return Number((db.prepare("PRAGMA user_version").get() as { user_version: number | bigint }).user_version);
+    } finally {
+      db.close();
+    }
   } finally {
-    db.close();
+    rmSync(staging, { recursive: true, force: true });
   }
 }

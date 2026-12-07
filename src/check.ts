@@ -81,7 +81,9 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     // Only databases that actually went through migrations say anything about them.
     const migrated = upgraded.filter(({ fixture }) => fixture.schemaVersion < loaded.target.schemaVersion);
     if (context.enabled.has("fresh-equivalence") && migrated.length) await checkFreshEquivalence(context, migrated);
-    const newest = (migrated.at(-1) ?? upgraded.at(-1))?.golden;
+    // Retreat reports app messages too, so prefer a database that is not private.
+    const shareable = upgraded.filter(({ fixture }) => !fixture.private);
+    const newest = (shareable.filter(({ fixture }) => fixture.schemaVersion < loaded.target.schemaVersion).at(-1) ?? shareable.at(-1))?.golden;
     if (context.enabled.has("retreat") && newest) await checkRetreat(context, newest);
     if (context.enabled.has("same-version")) await checkSameVersion(context);
   } finally {
@@ -120,8 +122,11 @@ async function open(context: Context, release: Release, directory: string, extra
   });
 }
 
-const describe = (outcome: ChildOutcome) =>
-  "message" in outcome.result ? `${outcome.result.status}: ${outcome.result.message}` : outcome.result.status;
+/** An outcome for a finding. Messages come from the app, so private subjects get them redacted. */
+const describe = (outcome: ChildOutcome, hidden = false) => {
+  if (!("message" in outcome.result)) return outcome.result.status;
+  return `${outcome.result.status}: ${hidden ? redactPrivate(outcome.result.message) : outcome.result.message}`;
+};
 
 const state = (context: Context, directory: string) => stateOf(context.scratch, directory, context.loaded.database);
 
@@ -139,6 +144,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   const target = loaded.target;
   const fixtureRelease = releaseById(loaded, fixture.release);
   const fail = (check: CheckName, message: string) => findings.push({ check, severity: "fail", fixture: fixture.id, message });
+  const why = (outcome: ChildOutcome) => describe(outcome, fixture.private);
 
   const base = context.scratch.directory(fixture.id);
   await fixture.install(base, loaded.database);
@@ -147,7 +153,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   const golden = context.scratch.copy(base, "golden");
   const upgraded = await open(context, target, golden, { probe: true });
   if (upgraded.result.status !== "ok") {
-    fail("upgrade", `${target.id} failed on it: ${describe(upgraded)}`);
+    fail("upgrade", `${target.id} failed on it: ${why(upgraded)}`);
     return undefined;
   }
   const after = state(context, golden);
@@ -170,7 +176,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
       const normalize = loaded.config.normalizeProbe ?? ((output: unknown) => output);
       const was = original.result.status === "ok" ? normalize(original.result.probe, fixtureRelease) : undefined;
       const now = upgraded.result.status === "ok" ? normalize(upgraded.result.probe, target) : undefined;
-      if (original.result.status !== "ok") fail("preservation", `${fixtureRelease.id} could not read its own fixture: ${describe(original)}`);
+      if (original.result.status !== "ok") fail("preservation", `${fixtureRelease.id} could not read its own fixture: ${why(original)}`);
       else {
         const subset = loaded.config.probeMatch === "subset";
         if (firstDifference(was, now, "", subset)) fail("preservation", probeDifference(fixtureRelease.id, was, target.id, now, fixture.private, subset));
@@ -181,7 +187,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   if (enabled.has("reopen")) {
     const again = context.scratch.copy(golden, "reopen");
     const reopened = await open(context, target, again);
-    if (reopened.result.status !== "ok") fail("reopen", `${target.id} could not reopen its own upgrade: ${describe(reopened)}`);
+    if (reopened.result.status !== "ok") fail("reopen", `${target.id} could not reopen its own upgrade: ${why(reopened)}`);
     else for (const difference of compareStates(after, state(context, again), { volatile: volatile(context) })) {
       fail("reopen", `reopening changed the database: ${difference}`);
     }
@@ -195,7 +201,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
       for (const step of [...steps, target]) {
         const outcome = await open(context, step, stepwise);
         if (outcome.result.status !== "ok") {
-          fail("path-independence", `stepping through ${step.id} failed: ${describe(outcome)}`);
+          fail("path-independence", `stepping through ${step.id} failed: ${why(outcome)}`);
           broken = true;
           break;
         }
@@ -345,11 +351,13 @@ async function checkCrashes(
   const { loaded, findings } = context;
   const target = loaded.target;
   const add = (severity: Finding["severity"], message: string, point?: CrashEvent): void => {
-    findings.push({ check: "crash", severity, fixture: fixture.id, message, point: point && { index: point.index, label: point.label } });
+    const label = point && (fixture.private ? redactPrivate(point.label) : point.label);
+    findings.push({ check: "crash", severity, fixture: fixture.id, message, point: point && { index: point.index, label: label! } });
   };
+  const why = (outcome: ChildOutcome) => describe(outcome, fixture.private);
 
   const record = await open(context, target, context.scratch.copy(base, "record"), { crash: { mode: "record" } });
-  if (record.result.status !== "ok" || !record.result.events) return add("fail", `recording the upgrade failed: ${describe(record)}`);
+  if (record.result.status !== "ok" || !record.result.events) return add("fail", `recording the upgrade failed: ${why(record)}`);
   const points = selectCrashPoints(record.result.events, loaded.config.crash?.sampleInTransaction ?? 3);
   context.stats.crashPoints += points.length;
 
@@ -364,7 +372,7 @@ async function checkCrashes(
     const crashed = context.scratch.copy(base, `crash-${point.index}`);
     const killed = await open(context, target, crashed, { crash: { mode: "kill", at: point.index } });
     if (killed.result.status !== "killed" || killed.signal !== "SIGKILL") {
-      return add("warn", `crash point was not reached; the upgrade may not be deterministic (${describe(killed)})`, point);
+      return add("warn", `crash point was not reached; the upgrade may not be deterministic (${why(killed)})`, point);
     }
     if (killed.result.event.label !== point.label) {
       add("warn", `crash point drifted: recorded "${point.label}", killed at "${killed.result.event.label}"`, point);
@@ -379,7 +387,7 @@ async function checkCrashes(
     const recovered = context.scratch.copy(crashed, "recover");
     const recovery = await open(context, target, recovered);
     if (recovery.result.status !== "ok") {
-      add("fail", `after a crash, ${target.id} cannot open the database: ${describe(recovery)}`, point);
+      add("fail", `after a crash, ${target.id} cannot open the database: ${why(recovery)}`, point);
     } else {
       for (const difference of compareStates(goldenState, state(context, recovered), acrossRuns(context))) {
         add("fail", `after a crash and reopen, the database differs from an uninterrupted upgrade: ${difference}`, point);
@@ -403,9 +411,28 @@ async function checkCrashes(
         }
       }
     } else {
-      add("fail", `${fixtureRelease.id} cannot open the crashed database: ${describe(retreat)}`, point);
+      add("fail", `${fixtureRelease.id} cannot open the crashed database: ${why(retreat)}`, point);
     }
   });
+}
+
+/**
+ * Hides values that may come from private data: quoted literals anywhere
+ * (SQL in crash labels, app error messages), and the last part of a message
+ * after ": " unless it looks like an identifier, so "no such trigger:
+ * sync_outbox_insert" stays readable and "Invalid title: My diary" does not.
+ */
+export function redactPrivate(text: string): string {
+  const quoted = text.replace(/'(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|`[^`]*`/g, (match) => `${match[0]}<hidden>${match[0]}`);
+  return quoted
+    .split("\n")
+    .map((line) => {
+      const at = line.lastIndexOf(": ");
+      if (at < 0) return line;
+      const tail = line.slice(at + 2);
+      return /^[\w.$<>-]+$/.test(tail) || tail.startsWith("<hidden>") || /^\S*<hidden>\S*$/.test(tail) ? line : `${line.slice(0, at + 2)}<hidden>`;
+    })
+    .join("\n");
 }
 
 /** Where two probe outputs first differ, with the values unless the data is private. */

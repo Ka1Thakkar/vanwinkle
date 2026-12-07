@@ -68,6 +68,41 @@ describe("captured fixtures", () => {
     assert.ok(report.findings.some((f) => f.fixture === "schema-2" && /probe output differs at \[1\]\.pinned: r2 read 1, r3 read 0/.test(f.message)), JSON.stringify(report.findings));
   });
 
+  it("are read from WAL content without anything written next to the source", async () => {
+    // A WAL-mode copy whose newest row exists only in the -wal file, with no -shm.
+    const { DatabaseSync } = await import("node:sqlite");
+    const { copyFileSync: copy, readdirSync, existsSync } = await import("node:fs");
+    const live = join(root, "live.sqlite");
+    copy(realDb, live);
+    const db = new DatabaseSync(live);
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; INSERT INTO notes (id, body) VALUES (11, 'only in the wal')");
+    const walOnly = join(root, "walonly.sqlite");
+    copy(live, walOnly);
+    copy(`${live}-wal`, `${walOnly}-wal`);
+    db.close();
+    assert.ok(!existsSync(`${walOnly}-shm`));
+    const walHash = sha256File(`${walOnly}-wal`);
+    const configPath = writeConfig("wal", "{}", `[{ id: "wal", path: "./walonly.sqlite", release: "r2" }]`,
+      `invariants: [{ name: "the WAL row arrived", sql: "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM notes WHERE id = 11)" }],`);
+    await captureFixtures({ configPath });
+    const report = await check({ configPath, checks: ["upgrade"] });
+    // The invariant fails on the seeded fixtures, which never had row 11; that proves it runs.
+    assert.ok(report.findings.some((f) => f.fixture === "schema-2" && /WAL row/.test(f.message)));
+    assert.deepEqual(report.findings.filter((f) => f.fixture === "wal"), [], JSON.stringify(report.findings));
+    assert.deepEqual(readdirSync(root).filter((name) => name.startsWith("walonly.sqlite")).sort(), ["walonly.sqlite", "walonly.sqlite-wal"]);
+    assert.equal(sha256File(`${walOnly}-wal`), walHash);
+  });
+
+  it("redact app error messages that may contain private data", async () => {
+    const probe = `runtime: { ...base.runtime, probe: (h) => { const row = h.db.prepare("SELECT body FROM notes WHERE id = 10").get(); throw new Error("Invalid note: " + row.body); } },`;
+    const configPath = writeConfig("errors", "{}", `[{ id: "real", path: "./real.sqlite", release: "r2" }]`, probe);
+    await captureFixtures({ configPath }).catch(() => undefined);
+    const report = await check({ configPath, checks: ["preservation"] });
+    const real = report.findings.filter((f) => f.fixture === "real");
+    assert.ok(real.some((f) => /runtime\.probe threw: Invalid note: <hidden>/.test(f.message)), JSON.stringify(real));
+    assert.ok(!JSON.stringify(report).includes("secret diary"), JSON.stringify(real));
+  });
+
   it("are rejected when they do not match their release or pinned hash", async () => {
     const configPath = writeConfig("wrong", "{}", `[
       { id: "old", path: "./real.sqlite", release: "r1" },
