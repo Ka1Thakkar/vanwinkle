@@ -58,10 +58,16 @@ describe("crash instrumentation", () => {
       await writeFile(dir + "/b", "2");
       await new Promise((done) => fs.rename(dir + "/b", dir + "/c", done));
       const fd = fs.openSync(dir + "/d", "w"); fs.writeSync(fd, "x"); fs.fsyncSync(fd); fs.closeSync(fd);
+      const fd2 = await new Promise((done) => fs.open(dir + "/e", "w", (error, fd) => done(fd)));
+      await new Promise((done) => fs.write(fd2, "y", done));
+      await new Promise((done) => fs.close(fd2, done));
+      const handle = await fs.promises.open(dir + "/f", "w");
+      await handle.write("z"); await handle.sync(); await handle.close();
       fs.writeFileSync(${JSON.stringify(join(outside, "ignored"))}, "outside");
     `).filter((e) => e.kind === "fs");
     assert.deepEqual(events.map((e) => e.label), [
       "fs.writeFile /a", "fs.promises.writeFile /b", "fs.rename /b → /c", "fs.open /d w", "fs.write (descriptor)", "fs.fsync (descriptor)",
+      "fs.open /e w", "fs.write (descriptor)", "fs.promises.open /f w", "filehandle.write (descriptor)", "filehandle.sync (descriptor)",
     ]);
   });
 

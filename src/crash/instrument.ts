@@ -8,8 +8,9 @@
  *   (callbacks while SQLite compiles one statement are one crash point:
  *   nothing reaches disk until it runs)
  * - each mutating `node:fs` call on a path inside the work directory (sync,
- *   callback and promise forms), and writes through descriptors opened there;
- *   write streams and async file handles get one point when they open
+ *   callback and promise forms), and writes, syncs and truncates through
+ *   descriptors and file handles opened there; a write stream gets one point
+ *   when it opens
  * - each close of a database connection
  *
  * In "record" mode the events are collected. In "kill" mode the process
@@ -110,29 +111,63 @@ export function installCrashInstrumentation(
     if (tracked) descriptors.add(fd);
     return fd;
   };
-  for (const name of ["writeSync", "fsyncSync", "fdatasyncSync", "ftruncateSync"]) {
-    const real = fsAny[name];
-    if (typeof real !== "function") continue;
-    fsAny[name] = function (this: unknown, ...args: unknown[]) {
-      if (descriptors.has(args[0] as number)) event("fs", `fs.${name.replace(/Sync$/, "")} (descriptor)`, false);
+  // Descriptor operations, sync and callback forms, for descriptors opened here.
+  for (const name of ["write", "writev", "fsync", "fdatasync", "ftruncate"]) {
+    for (const form of [`${name}Sync`, name]) {
+      const real = fsAny[form];
+      if (typeof real !== "function") continue;
+      fsAny[form] = function (this: unknown, ...args: unknown[]) {
+        if (descriptors.has(args[0] as number)) event("fs", `fs.${name} (descriptor)`, false);
+        return real.apply(this, args);
+      };
+    }
+  }
+  for (const form of ["closeSync", "close"]) {
+    const real = fsAny[form]!;
+    fsAny[form] = function (this: unknown, ...args: unknown[]) {
+      descriptors.delete(args[0] as number);
       return real.apply(this, args);
     };
   }
-  const realCloseSync = fs.closeSync;
-  fsAny.closeSync = function (this: unknown, ...args: unknown[]) {
-    descriptors.delete(args[0] as number);
-    return (realCloseSync as (...a: unknown[]) => unknown).apply(this, args);
+  // Callback open: track the descriptor it hands back.
+  const realOpen = fsAny.open!;
+  fsAny.open = function (this: unknown, ...args: unknown[]) {
+    const callback = args.at(-1);
+    const flags = typeof args[1] === "function" ? undefined : args[1];
+    const tracked = opensForWrite(flags) && inside(args[0]);
+    if (tracked) event("fs", `fs.open ${relative(args[0])} ${String(flags)}`, false);
+    if (tracked && typeof callback === "function") {
+      args[args.length - 1] = (error: unknown, fd: number) => {
+        if (!error) descriptors.add(fd);
+        (callback as (e: unknown, fd: number) => void)(error, fd);
+      };
+    }
+    return realOpen.apply(this, args);
   };
-  // Coarse: one point when a write stream or an async handle opens, not per write.
-  for (const [target, name, prefix] of [[fsAny, "createWriteStream", "fs."], [fsAny, "open", "fs."], [promises, "open", "fs.promises."]] as const) {
-    const real = target[name];
-    if (typeof real !== "function") continue;
-    target[name] = function (this: unknown, ...args: unknown[]) {
-      const writing = name === "createWriteStream" || opensForWrite(typeof args[1] === "function" ? undefined : args[1]);
-      if (writing && inside(args[0])) event("fs", `${prefix}${name} ${relative(args[0])}`, false);
-      return real.apply(this, args);
-    };
-  }
+  // Promise open: crash points on the handle's writes, syncs and truncates.
+  const realPromisesOpen = promises.open!;
+  promises.open = async function (this: unknown, ...args: unknown[]) {
+    const tracked = opensForWrite(args[1]) && inside(args[0]);
+    if (tracked) event("fs", `fs.promises.open ${relative(args[0])} ${String(args[1])}`, false);
+    const handle = (await realPromisesOpen.apply(this, args)) as Record<string, (...a: unknown[]) => unknown>;
+    if (tracked) {
+      for (const method of ["write", "writev", "writeFile", "appendFile", "truncate", "sync", "datasync"]) {
+        const real = handle[method];
+        if (typeof real !== "function") continue;
+        handle[method] = function (this: unknown, ...methodArgs: unknown[]) {
+          event("fs", `filehandle.${method} (descriptor)`, false);
+          return real.apply(this, methodArgs);
+        };
+      }
+    }
+    return handle;
+  };
+  // Coarse: one point when a write stream opens, not per write.
+  const realCreateWriteStream = fsAny.createWriteStream!;
+  fsAny.createWriteStream = function (this: unknown, ...args: unknown[]) {
+    if (inside(args[0])) event("fs", `fs.createWriteStream ${relative(args[0])}`, false);
+    return realCreateWriteStream.apply(this, args);
+  };
   syncBuiltinESMExports();
 
   // node:sqlite: patch prototypes (swapping the exported class does not reach importers).
