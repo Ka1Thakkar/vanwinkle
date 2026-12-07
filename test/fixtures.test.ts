@@ -41,6 +41,16 @@ describe("fixtures", () => {
     assert.ok(problems.some((p) => /schema version 2.*no fixture/i.test(p)), problems.join("\n"));
   });
 
+  it("lets only one capture run at a time in a fixtures directory", async () => {
+    const fixturesDir = fresh();
+    const results = await Promise.allSettled([captureFixtures({ configPath, fixturesDir }), captureFixtures({ configPath, fixturesDir })]);
+    assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+    const rejected = results.find((r) => r.status === "rejected") as PromiseRejectedResult;
+    assert.match(String(rejected.reason), /Another capture is running/);
+    assert.deepEqual(await verifyFixtures({ configPath, fixturesDir }), []);
+    await captureFixtures({ configPath, fixturesDir }); // the lock is released afterwards
+  });
+
   it("never modifies fixtures while checking", async () => {
     const fixturesDir = fresh();
     await captureFixtures({ configPath, fixturesDir });

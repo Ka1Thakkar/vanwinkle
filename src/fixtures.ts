@@ -1,4 +1,5 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { loadConfig, releaseModule, type LoadedConfig, type Release } from "./config.ts";
@@ -56,6 +57,22 @@ export async function captureFixtures(options: FixtureOptions): Promise<FixtureM
   const loaded = await loadConfig(options.configPath);
   const directory = fixturesDirectory(loaded, options.fixturesDir);
   mkdirSync(directory, { recursive: true });
+  // One capture at a time per fixtures directory.
+  const lock = join(directory, ".capture.lock");
+  try {
+    closeSync(openSync(lock, "wx"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`Another capture is running in ${directory} (or one crashed: remove ${lock})`);
+    throw error;
+  }
+  try {
+    return await captureLocked(loaded, directory);
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
+async function captureLocked(loaded: LoadedConfig, directory: string): Promise<FixtureManifest> {
   const manifest = readManifest(directory, loaded.config.subject);
   const fixtures = [...manifest.fixtures];
   const scratch = new Scratch();
@@ -94,15 +111,25 @@ export async function captureFixtures(options: FixtureOptions): Promise<FixtureM
   fixtures.sort((a, b) => a.schemaVersion - b.schemaVersion);
   const next: FixtureManifest = { subject: loaded.config.subject, fixtures };
   if (JSON.stringify(next.fixtures) !== JSON.stringify(manifest.fixtures)) {
-    writeFileSync(join(directory, "manifest.json"), `${JSON.stringify(next, null, 2)}\n`);
+    const temporary = join(directory, `manifest.json.partial-${process.pid}`);
+    writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`);
+    renameSync(temporary, join(directory, "manifest.json"));
   }
   return next;
 }
 
+/** Publishes a copy at `destination` without ever replacing an existing file. */
 function freeze(source: string, destination: string): void {
-  const temporary = `${destination}.partial`;
+  const temporary = `${destination}.partial-${process.pid}-${randomUUID()}`;
   copyFileSync(source, temporary);
-  renameSync(temporary, destination);
+  try {
+    linkSync(temporary, destination); // fails if destination exists, unlike rename
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`${destination} appeared during capture; refusing to overwrite it`);
+    throw error;
+  } finally {
+    rmSync(temporary, { force: true });
+  }
 }
 
 /** Puts a fixture's database and sidecars into an empty directory. */
