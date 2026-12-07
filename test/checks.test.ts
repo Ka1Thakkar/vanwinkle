@@ -35,6 +35,15 @@ describe("checks against the synthetic notes app", { concurrency: true }, () => 
     assert.equal(failures(findings, "upgrade").length, 0, describeAll(findings));
   });
 
+  it("probeMatch subset lets newer releases show more, but not less", async () => {
+    const exact = failures(await run("probegrows", ["preservation"]), "preservation");
+    assert.ok(exact.some((f) => /probe output differs at \[0\]\.tag_id/.test(f.message)), describeAll(exact));
+    const subset = await run("probesubset", ["preservation"]);
+    assert.deepEqual(failures(subset), [], describeAll(subset));
+    const loss = failures(await run("probesubsetloss", ["preservation"]), "preservation");
+    assert.ok(loss.some((f) => /probe output differs at \[1\]\.pinned: r2 read 1, r3 read 0/.test(f.message)), describeAll(loss));
+  });
+
   it("fresh-equivalence catches a fresh-install schema that differs from the upgraded one", async () => {
     const findings = await run("freshschema", ["fresh-equivalence"]);
     assert.ok(failures(findings, "fresh-equivalence").some((f) => /notes_pinned/.test(f.message)), describeAll(findings));

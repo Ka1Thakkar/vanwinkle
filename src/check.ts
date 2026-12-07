@@ -171,7 +171,10 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
       const was = original.result.status === "ok" ? normalize(original.result.probe, fixtureRelease) : undefined;
       const now = upgraded.result.status === "ok" ? normalize(upgraded.result.probe, target) : undefined;
       if (original.result.status !== "ok") fail("preservation", `${fixtureRelease.id} could not read its own fixture: ${describe(original)}`);
-      else if (!isDeepStrictEqual(was, now)) fail("preservation", probeDifference(fixtureRelease.id, was, target.id, now, fixture.private));
+      else {
+        const subset = loaded.config.probeMatch === "subset";
+        if (firstDifference(was, now, "", subset)) fail("preservation", probeDifference(fixtureRelease.id, was, target.id, now, fixture.private, subset));
+      }
     }
   }
 
@@ -406,8 +409,8 @@ async function checkCrashes(
 }
 
 /** Where two probe outputs first differ, with the values unless the data is private. */
-function probeDifference(oldId: string, was: unknown, newId: string, now: unknown, hidden: boolean): string {
-  const at = firstDifference(was, now, "");
+function probeDifference(oldId: string, was: unknown, newId: string, now: unknown, hidden: boolean, subset: boolean): string {
+  const at = firstDifference(was, now, "", subset);
   const where = at ? ` at ${at.path || "the top level"}` : "";
   if (hidden) return `probe output differs${where} (values hidden: private data)`;
   return at
@@ -415,19 +418,27 @@ function probeDifference(oldId: string, was: unknown, newId: string, now: unknow
     : `probe output differs: ${oldId} read ${short(was)}, ${newId} read ${short(now)}`;
 }
 
-function firstDifference(a: unknown, b: unknown, path: string): { path: string; was: unknown; now: unknown } | undefined {
+/**
+ * The first place `b` differs from `a`. With `subset`, keys only `b` has are
+ * ignored, so `b` may show more than `a` but not less or different.
+ */
+function firstDifference(a: unknown, b: unknown, path: string, subset = false): { path: string; was: unknown; now: unknown } | undefined {
   if (isDeepStrictEqual(a, b)) return undefined;
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return { path: `${path}.length`, was: a.length, now: b.length };
     for (let i = 0; i < a.length; i++) {
-      const found = firstDifference(a[i], b[i], `${path}[${i}]`);
+      const found = firstDifference(a[i], b[i], `${path}[${i}]`, subset);
       if (found) return found;
     }
-  } else if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
-    for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
-      const found = firstDifference((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], `${path}.${key}`);
+    return undefined;
+  }
+  if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
+    const keys = subset ? Object.keys(a) : [...new Set([...Object.keys(a), ...Object.keys(b)])];
+    for (const key of keys) {
+      const found = firstDifference((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], `${path}.${key}`, subset);
       if (found) return found;
     }
+    return undefined;
   }
   return { path, was: a, now: b };
 }

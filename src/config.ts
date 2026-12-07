@@ -92,6 +92,13 @@ export interface Config {
     readonly changes?: Readonly<Record<string, string>>;
   };
   readonly normalizeProbe?: (output: unknown, release: Release) => unknown;
+  /**
+   * `exact` (default): old and new probe outputs must be equal. `subset`:
+   * everything the old release showed must still be there, and the new one
+   * may show more (object keys it adds are ignored), so a probe can read
+   * features as releases gain them.
+   */
+  readonly probeMatch?: "exact" | "subset";
   readonly invariants?: readonly Invariant[];
   /**
    * Tag the UUIDs a release generates (crypto.randomUUID) and freeze
