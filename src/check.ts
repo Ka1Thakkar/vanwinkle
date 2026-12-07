@@ -128,7 +128,7 @@ async function checkFixture(context: Context, fixture: FixtureEntry, file: strin
   const golden = context.scratch.copy(base, "golden");
   const upgraded = await open(context, target, golden, { probe: true });
   if (upgraded.result.status !== "ok") {
-    fail("upgrade", `${target.id} could not open it: ${describe(upgraded)}`);
+    fail("upgrade", `${target.id} failed on it: ${describe(upgraded)}`);
     return undefined;
   }
   const after = state(context, golden);

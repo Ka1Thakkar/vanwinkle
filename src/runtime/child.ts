@@ -39,16 +39,20 @@ try {
   process.exit(0);
 }
 
+// Name the step that failed: an error in runtime.probe is a config problem, not a failed upgrade.
+let stage = "runtime.seed";
 try {
   if (job.op === "seed") {
     if (!runtime.seed) throw new Error("runtime.seed is required to capture seeded fixtures");
     await runtime.seed(handle, release, module);
   }
+  stage = "runtime.probe";
   const probe = job.probe && runtime.probe ? await runtime.probe(handle, release, module) : undefined;
+  stage = "runtime.close";
   await runtime.close(handle, release);
   result({ status: "ok", probe: probe === undefined ? undefined : JSON.parse(JSON.stringify(probe, bigints)), events: collect?.() as never });
 } catch (error) {
-  result({ status: "error", message: `after open: ${error instanceof Error ? error.message : String(error)}`, events: collect?.() as never });
+  result({ status: "error", message: `opened, then ${stage} threw: ${error instanceof Error ? error.message : String(error)}`, events: collect?.() as never });
 }
 
 function bigints(_key: string, value: unknown) {
