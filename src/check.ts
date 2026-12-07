@@ -8,6 +8,7 @@ import type { CrashEvent } from "./crash/instrument.ts";
 import { appFiles, hashDirectory, Scratch, stateOf } from "./files.ts";
 import { fixtureReleases, fixturesDirectory, installFixture, readManifest, verifyFixtures, type FixtureEntry } from "./fixtures.ts";
 import { runChild, mapLimit, type ChildOutcome } from "./runtime/node.ts";
+import { GENERATED_UUID } from "./runtime/determinism.ts";
 import type { ChildJob } from "./runtime/protocol.ts";
 import { compareStates, healthProblems, type DatabaseState } from "./sqlite/inspect.ts";
 
@@ -115,6 +116,12 @@ const state = (context: Context, directory: string) => stateOf(context.scratch, 
 
 const volatile = (context: Context) => context.loaded.config.expect?.volatile ?? [];
 
+/** For comparing two runs that took different routes: generated ids count as equal. */
+const acrossRuns = (context: Context) => ({
+  volatile: volatile(context),
+  generated: context.loaded.config.deterministic ? GENERATED_UUID : undefined,
+});
+
 /** Upgrade one fixture to the target and run every per-fixture check. Returns the golden directory. */
 async function checkFixture(context: Context, fixture: FixtureEntry, fixturesDir: string): Promise<string | undefined> {
   const { loaded, findings, enabled } = context;
@@ -181,7 +188,7 @@ async function checkFixture(context: Context, fixture: FixtureEntry, fixturesDir
       }
       if (!broken) {
         const route = [fixture.release, ...steps.map((s) => s.id), target.id].join(" → ");
-        for (const difference of compareStates(after, state(context, stepwise), { volatile: volatile(context) })) {
+        for (const difference of compareStates(after, state(context, stepwise), acrossRuns(context))) {
           fail("path-independence", `${route} differs from ${fixture.release} → ${target.id}: ${difference}`);
         }
       }
@@ -319,7 +326,7 @@ async function checkCrashes(
     if (recovery.result.status !== "ok") {
       add("fail", `after a crash, ${target.id} cannot open the database: ${describe(recovery)}`, point);
     } else {
-      for (const difference of compareStates(goldenState, state(context, recovered), { volatile: volatile(context) })) {
+      for (const difference of compareStates(goldenState, state(context, recovered), acrossRuns(context))) {
         add("fail", `after a crash and reopen, the database differs from an uninterrupted upgrade: ${difference}`, point);
       }
       const litter = appFiles(recovered, loaded.database).filter((name) => !goldenFiles.includes(name));
@@ -336,7 +343,7 @@ async function checkCrashes(
       }
     } else if (retreat.result.status === "ok") {
       if (baselineState) {
-        for (const difference of compareStates(baselineState, now(), { volatile: volatile(context) })) {
+        for (const difference of compareStates(baselineState, now(), acrossRuns(context))) {
           add("fail", `${fixtureRelease.id} opened the crashed database but sees different data: ${difference}`, point);
         }
       }

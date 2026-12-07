@@ -10,6 +10,9 @@
 //   dropPinned: true      migration 3 forgets to copy one column
 //   freshSchema: true     new installs use a hand-written schema that is
 //                         missing an index the migrations create
+//   stamp: true           records each schema version it reaches with a random
+//                         id and a timestamp, in its own write after the
+//                         migrations (not a bug: values differ on every run)
 import { randomUUID } from "node:crypto";
 import { existsSync, renameSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -57,6 +60,7 @@ export function makeApp(options) {
     backup = false,
     dropPinned = false,
     freshSchema = false,
+    stamp = false,
   } = options;
   const available = migrations.filter((migration) => migration.version <= version);
   const sqlFor = (migration) => (typeof migration.sql === "function" ? migration.sql(dropPinned) : migration.sql);
@@ -103,6 +107,10 @@ export function makeApp(options) {
       try {
         db.exec("PRAGMA foreign_keys = ON");
         const schemaVersion = migrate(db, path);
+        if (stamp) {
+          db.exec("CREATE TABLE IF NOT EXISTS upgrades (version INTEGER PRIMARY KEY, id TEXT NOT NULL, at INTEGER NOT NULL)");
+          db.prepare("INSERT OR IGNORE INTO upgrades (version, id, at) VALUES (?, ?, ?)").run(schemaVersion, randomUUID(), Date.now());
+        }
         if (path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
         return { db, schemaVersion, isNew, close: () => db.close() };
       } catch (error) {

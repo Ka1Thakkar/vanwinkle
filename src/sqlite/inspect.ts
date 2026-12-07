@@ -35,6 +35,11 @@ export interface CompareOptions {
   readonly volatile?: readonly string[];
   /** Tables (`t`) or columns (`t.c`) that are allowed to differ. */
   readonly ignore?: readonly string[];
+  /**
+   * Values the app generated during a run (see `Config.deterministic`). Any
+   * match counts as equal to any other, since two runs generate different ones.
+   */
+  readonly generated?: RegExp;
 }
 
 const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
@@ -135,9 +140,13 @@ function readTable(db: DatabaseSync, table: string): TableInfo {
  * Digest of a table over a subset of columns, independent of row order and of
  * the columns left out. Rows are compared as a multiset.
  */
-export function tableDigest(table: TableInfo, columns: readonly string[]): string {
+export function tableDigest(table: TableInfo, columns: readonly string[], generated?: RegExp): string {
   const rows: string[] = [];
-  for (let i = 0; i < table.rows; i++) rows.push(columns.map((c) => table.cells[c]?.[i] ?? "<missing>").join("\u0000"));
+  const cell = (c: string, i: number) => {
+    const value = table.cells[c]?.[i] ?? "<missing>";
+    return generated ? value.replace(generated, "<generated>") : value;
+  };
+  for (let i = 0; i < table.rows; i++) rows.push(columns.map((c) => cell(c, i)).join("\u0000"));
   rows.sort();
   return sha(rows.join("\u0001"));
 }
@@ -183,8 +192,9 @@ export function compareStates(expected: DatabaseState, actual: DatabaseState, op
         continue;
       }
       const kept = columns.filter((c) => b.columns.includes(c));
-      if (tableDigest(a, kept) !== tableDigest(b, kept)) {
-        const changed = kept.filter((c) => tableDigest(a, [c]) !== tableDigest(b, [c]));
+      const g = options.generated;
+      if (tableDigest(a, kept, g) !== tableDigest(b, kept, g)) {
+        const changed = kept.filter((c) => tableDigest(a, [c], g) !== tableDigest(b, [c], g));
         differences.push(`${name}: values changed in ${changed.map((c) => `${name}.${c}`).join(", ") || "rows"}`);
       }
     }

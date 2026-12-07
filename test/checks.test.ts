@@ -50,6 +50,13 @@ describe("checks against the synthetic notes app", { concurrency: true }, () => 
     assert.ok(failures(findings, "crash").length > 0, describeAll(findings));
   });
 
+  it("crash compares app-generated ids exactly only in deterministic mode", async () => {
+    const random = await run("stamp", ["crash"]);
+    assert.ok(failures(random, "crash").some((f) => /upgrades\.id/.test(f.message)), describeAll(random));
+    const deterministic = await run("stampdeterministic", ["crash"]);
+    assert.deepEqual(failures(deterministic), [], describeAll(deterministic));
+  });
+
   it("crash reports leftover files from an interrupted backup as a warning, not a failure", async () => {
     const findings = await run("backup", ["crash"]);
     assert.equal(failures(findings).length, 0, describeAll(findings));

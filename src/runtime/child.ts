@@ -27,6 +27,10 @@ const loaded = await loadConfig(job.configPath);
 const release = loaded.config.releases.find((r) => r.id === job.releaseId);
 if (!release) throw new Error(`Unknown release ${job.releaseId}`);
 const runtime = loaded.config.runtime;
+if (loaded.config.deterministic && job.op !== "seed") {
+  const { installDeterminism } = await import("./determinism.ts");
+  installDeterminism(typeof loaded.config.deterministic === "object" ? loaded.config.deterministic : {});
+}
 const module = await import(pathToFileURL(job.modulePath).href);
 
 let handle: unknown;

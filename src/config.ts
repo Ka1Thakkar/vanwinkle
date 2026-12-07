@@ -70,6 +70,15 @@ export interface Config {
   };
   readonly normalizeProbe?: (output: unknown, release: Release) => unknown;
   readonly invariants?: readonly Invariant[];
+  /**
+   * Tag the UUIDs a release generates (crypto.randomUUID) and freeze
+   * Date.now() in release processes. Comparisons between runs that took
+   * different routes (crash recovery, step-by-step upgrades) then treat any
+   * generated id as equal to any other, and generated timestamps match. Turn
+   * it on when the app generates ids or timestamps while upgrading. Fixtures
+   * are captured without it.
+   */
+  readonly deterministic?: boolean | { readonly now?: number };
   /** How `vanwinkle releases discover` finds releases in git history. */
   readonly discover?: DiscoverConfig;
   /** Where built releases are cached. Default `$XDG_CACHE_HOME/vanwinkle` or `~/.cache/vanwinkle`. */

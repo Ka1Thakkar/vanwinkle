@@ -6,6 +6,7 @@ interface AppOptions {
   readonly backup?: boolean;
   readonly dropPinned?: boolean;
   readonly freshSchema?: boolean;
+  readonly stamp?: boolean;
 }
 
 interface Handle {
