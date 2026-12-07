@@ -77,6 +77,24 @@ export default defineConfig({
 });
 ```
 
+### Real databases
+
+`captured` adds databases from real installs, such as a copy of your own
+library, without copying them anywhere. vanwinkle opens each one read-only
+(as immutable when it has no WAL content, so nothing is written next to it),
+copies it with SQLite's backup API, runs every check on the copy, and fails
+if the source changed. They are private by default: findings show counts,
+table and column names, and where a probe differs, never the values.
+
+```ts
+captured: [{
+  id: "my-library",
+  path: "../snapshots/library.sqlite",
+  release: "v20@99d3dbb",               // its user_version must match this release
+  sha256: "d976…",                      // optional pin
+}],
+```
+
 `vanwinkle releases discover` writes `releases.json` for review. If a migration
 was edited after it was introduced, the last commit at that version becomes a
 release too, and `same-version` compares the two. Discovering again reports any
