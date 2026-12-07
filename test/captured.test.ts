@@ -99,7 +99,7 @@ describe("captured fixtures", () => {
     await captureFixtures({ configPath }).catch(() => undefined);
     const report = await check({ configPath, checks: ["preservation"] });
     const real = report.findings.filter((f) => f.fixture === "real");
-    assert.ok(real.some((f) => /runtime\.probe threw: Invalid note: <hidden>/.test(f.message)), JSON.stringify(real));
+    assert.ok(real.some((f) => /error \(message hidden: private data; digest [0-9a-f]{12}\)/.test(f.message)), JSON.stringify(real));
     assert.ok(!JSON.stringify(report).includes("secret diary"), JSON.stringify(real));
   });
 

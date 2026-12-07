@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { availableParallelism } from "node:os";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -122,10 +123,16 @@ async function open(context: Context, release: Release, directory: string, extra
   });
 }
 
-/** An outcome for a finding. Messages come from the app, so private subjects get them redacted. */
+/**
+ * An outcome for a finding. Its message comes from the app and may quote
+ * data, so for private subjects only a digest is shown: identical errors
+ * still group, and nothing of the text leaves the machine.
+ */
 const describe = (outcome: ChildOutcome, hidden = false) => {
   if (!("message" in outcome.result)) return outcome.result.status;
-  return `${outcome.result.status}: ${hidden ? redactPrivate(outcome.result.message) : outcome.result.message}`;
+  const { status, message } = outcome.result;
+  if (!hidden) return `${status}: ${message}`;
+  return `${status} (message hidden: private data; digest ${createHash("sha256").update(message).digest("hex").slice(0, 12)})`;
 };
 
 const state = (context: Context, directory: string) => stateOf(context.scratch, directory, context.loaded.database);
@@ -375,7 +382,8 @@ async function checkCrashes(
       return add("warn", `crash point was not reached; the upgrade may not be deterministic (${why(killed)})`, point);
     }
     if (killed.result.event.label !== point.label) {
-      add("warn", `crash point drifted: recorded "${point.label}", killed at "${killed.result.event.label}"`, point);
+      const shown = (label: string) => (fixture.private ? redactPrivate(label) : label);
+      add("warn", `crash point drifted: recorded "${shown(point.label)}", killed at "${shown(killed.result.event.label)}"`, point);
     }
     const key = hashDirectory(crashed);
     if (seen.has(key)) return;
@@ -417,22 +425,13 @@ async function checkCrashes(
 }
 
 /**
- * Hides values that may come from private data: quoted literals anywhere
- * (SQL in crash labels, app error messages), and the last part of a message
- * after ": " unless it looks like an identifier, so "no such trigger:
- * sync_outbox_insert" stays readable and "Invalid title: My diary" does not.
+ * Hides quoted literals in a vanwinkle-made label (SQL action and table, or a
+ * file path), for private subjects. App-provided messages are not redacted
+ * this way: they are dropped entirely (see `describe`), because no heuristic
+ * can tell a private value from an identifier in free text.
  */
 export function redactPrivate(text: string): string {
-  const quoted = text.replace(/'(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|`[^`]*`/g, (match) => `${match[0]}<hidden>${match[0]}`);
-  return quoted
-    .split("\n")
-    .map((line) => {
-      const at = line.lastIndexOf(": ");
-      if (at < 0) return line;
-      const tail = line.slice(at + 2);
-      return /^[\w.$<>-]+$/.test(tail) || tail.startsWith("<hidden>") || /^\S*<hidden>\S*$/.test(tail) ? line : `${line.slice(0, at + 2)}<hidden>`;
-    })
-    .join("\n");
+  return text.replace(/'(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|`[^`]*`/g, (match) => `${match[0]}<hidden>${match[0]}`);
 }
 
 /** Where two probe outputs first differ, with the values unless the data is private. */
