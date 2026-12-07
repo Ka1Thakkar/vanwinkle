@@ -15,6 +15,7 @@ Status: early. SQLite only, apps whose database code runs on Node (`node:sqlite`
 |---|---|
 | `upgrade` | Does every old release's database open with the target release, at the right schema version, healthy, with invariants holding? |
 | `fresh-equivalence` | Is an upgraded database's schema the same as a fresh install's? |
+| `same-version` | Do releases that declare the same schema version create the same schema? (Catches migrations edited after they shipped.) |
 | `preservation` | Did user data survive, both in the tables and through the app's own reads? |
 | `reopen` | Does opening an upgraded database again change nothing? |
 | `path-independence` | Does skipping releases give the same result as installing every one? |
@@ -51,7 +52,39 @@ export default defineConfig({
 });
 ```
 
+### Releases from git history
+
+Without release builds or tags, vanwinkle can find releases in git: for each
+schema version, the first commit whose migrations file declares it. It builds
+each one from that commit with esbuild (TypeScript and workspace packages are
+fine) without touching your checkout.
+
+```ts
+import { defineConfig, gitReleases } from "vanwinkle";
+
+export default defineConfig({
+  // ...
+  discover: {
+    sources: [{ repo: "../app", ref: "main" }],
+    file: "packages/db/src/migrations.ts",   // the largest `version: N` is the schema version
+  },
+  releases: gitReleases(new URL("./releases.json", import.meta.url), {
+    entry: "packages/db/src/index.ts",
+    alias: { "@app/shared": "packages/shared/src/index.ts" },
+  }),
+  sidecars: ["app.sqlite.device-id"],   // files next to the database that belong to it
+  deterministic: true,                  // tag generated ids, freeze the clock
+});
+```
+
+`vanwinkle releases discover` writes `releases.json` for review. If a migration
+was edited after it was introduced, the last commit at that version becomes a
+release too, and `same-version` compares the two. Discovering again reports any
+change, and fails if history was rewritten under an existing fixture.
+
 ```sh
+vanwinkle releases discover  # find releases in git history (config.discover)
+vanwinkle releases build     # build them all, to check they bundle
 vanwinkle fixtures capture   # one frozen fixture per schema version, written by that release
 vanwinkle fixtures verify    # hashes intact, no schema version missing a fixture
 vanwinkle check              # every check; --checks crash,retreat for a subset
@@ -65,6 +98,7 @@ npm run check    # typecheck + tests
 ```
 
 The tests drive a small synthetic notes app (`test/subject/app.mjs`) with one
-switchable bug per check.
+switchable bug per check, and a TypeScript workspace version of it committed
+to throwaway git repositories (`test/git-releases.test.ts`).
 
 Licensed under Apache-2.0.
