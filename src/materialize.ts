@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { build, version as esbuildVersion } from "esbuild";
-import { archiveTree, resolveCommit } from "./git.ts";
+import { applyPatch, archiveTree, resolveCommit } from "./git.ts";
 
 /** A release built from a commit of a git repository. */
 export interface GitSource {
@@ -19,6 +19,12 @@ export interface GitSource {
   readonly include?: readonly string[];
   /** Directories to resolve third-party packages from, relative to the config file. */
   readonly nodePaths?: readonly string[];
+  /**
+   * Unified diffs (relative to the config file) applied to the tree before
+   * building, in order: a candidate migration not committed yet, or a
+   * deliberately broken one to see which check catches it.
+   */
+  readonly patches?: readonly string[];
 }
 
 /** Bump when the output of a build changes for the same inputs. */
@@ -38,14 +44,21 @@ export async function materialize(source: GitSource, baseDirectory: string, cach
   const commit = resolveCommit(repo, source.commit);
   const include = [...(source.include ?? [])].sort();
   const nodePaths = (source.nodePaths ?? []).map((path) => resolve(baseDirectory, path));
+  const patches = (source.patches ?? []).map((path) => {
+    const absolute = resolve(baseDirectory, path);
+    if (!existsSync(absolute)) throw new Error(`Patch ${path} does not exist`);
+    return { path: absolute, digest: createHash("sha256").update(readFileSync(absolute)).digest("hex") };
+  });
   const key = createHash("sha256")
-    .update(JSON.stringify({ BUILD_FORMAT, esbuildVersion, commit, entry: source.entry, alias: sortKeys(source.alias ?? {}), include, nodePaths }))
+    .update(JSON.stringify({ BUILD_FORMAT, esbuildVersion, commit, entry: source.entry, alias: sortKeys(source.alias ?? {}), include, nodePaths, patches: patches.map((p) => p.digest) }))
     .digest("hex")
     .slice(0, 24);
   const output = join(cacheDirectory, "builds", key, "release.mjs");
   if (existsSync(output)) return output;
 
-  const tree = extractTree(repo, commit, include, cacheDirectory);
+  const tree = patches.length
+    ? patchedTree(extractTree(repo, commit, include, cacheDirectory), patches, cacheDirectory)
+    : extractTree(repo, commit, include, cacheDirectory);
   const inTree = (path: string) => {
     if (isAbsolute(path) || path.split(/[\\/]/).includes("..")) throw new Error(`${path} must be a relative path inside the repository`);
     return join(tree, path);
@@ -99,6 +112,22 @@ function extractTree(repo: string, commit: string, include: readonly string[], c
     rmSync(staging, { recursive: true, force: true });
   }
   return tree;
+}
+
+/** A copy of `tree` with the patches applied, cached by the patches' content. */
+function patchedTree(tree: string, patches: readonly { path: string; digest: string }[], cacheDirectory: string): string {
+  const suffix = createHash("sha256").update(patches.map((p) => p.digest).join("\0")).digest("hex").slice(0, 12);
+  const patched = `${tree}+${suffix}`;
+  if (existsSync(patched)) return patched;
+  const staging = mkdtempSync(`${patched}.`);
+  try {
+    cpSync(tree, staging, { recursive: true });
+    for (const patch of patches) applyPatch(staging, patch.path);
+    if (!existsSync(patched)) renameSync(staging, patched);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+  return patched;
 }
 
 function sortKeys(record: Readonly<Record<string, string>>): Record<string, string> {

@@ -196,6 +196,24 @@ describe("releases from git history", () => {
     assert.ok(report.stats.crashPoints > 0);
   });
 
+  it("applies patches before building, so a broken migration can be tested without committing it", async () => {
+    discoverReleases(discover, root);
+    // Make the patch from a working-tree edit in b, then undo the edit.
+    const b = join(root, "b");
+    const file = join(b, "packages/db/src/migrations.ts");
+    const original = readFileSync(file, "utf8");
+    writeFileSync(file, original.replace(`REFERENCES tags(id);" }`, `REFERENCES tags(id); UPDATE notes SET pinned = 0;" }`));
+    writeFileSync(join(root, "break.patch"), `${git(b, "diff")}\n`);
+    git(b, "checkout", "--", ".");
+    const broken = join(root, "broken.config.ts");
+    writeFileSync(broken, readFileSync(configPath, "utf8")
+      .replace(`include: ["packages"],\n  }),`, `include: ["packages"],\n  }).map((r) => r.id.startsWith("head@") ? { ...r, source: { ...r.source, patches: ["./break.patch"] } } : r),`)
+      .replace(`dir: "./fixtures"`, `dir: "./fixtures-broken"`));
+    await captureFixtures({ configPath: broken });
+    const report = await check({ configPath: broken, checks: ["preservation"] });
+    assert.ok(report.findings.some((f) => f.check === "preservation" && f.fixture === "schema-2" && /notes\.pinned/.test(f.message)), JSON.stringify(report.findings));
+  });
+
   it("flags a schema version whose introducing commit changed", () => {
     discoverReleases(discover, root);
     const a = join(root, "a");

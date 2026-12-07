@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { dirname } from "node:path";
 
 /**
  * Read-only git access. vanwinkle never checks out, fetches or writes in a
@@ -53,4 +54,20 @@ export function showFile(repo: string, commit: string, path: string): string | u
 export function archiveTree(repo: string, commit: string, directory: string, paths: readonly string[] = []): void {
   const tar = git(repo, ["archive", "--format=tar", commit, ...(paths.length ? ["--", ...paths] : [])]);
   execFileSync("tar", ["-x", "-f", "-", "-C", directory], { input: tar, stdio: ["pipe", "ignore", "pipe"] });
+}
+
+/** Applies a unified diff to a plain directory (not a repository). */
+export function applyPatch(directory: string, patch: string): void {
+  try {
+    // The ceiling stops git from finding a repository above the directory,
+    // where it would apply paths relative to that repository instead.
+    execFileSync("git", ["apply", "--whitespace=nowarn", patch], {
+      cwd: directory,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, GIT_CEILING_DIRECTORIES: dirname(directory) },
+    });
+  } catch (error) {
+    const stderr = (error as { stderr?: Buffer }).stderr?.toString().trim();
+    throw new Error(`Patch ${patch} does not apply: ${stderr || (error as Error).message}`);
+  }
 }
