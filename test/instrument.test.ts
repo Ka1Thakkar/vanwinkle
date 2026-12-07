@@ -12,17 +12,22 @@ after(() => {
   rmSync(outside, { recursive: true, force: true });
 });
 
-/** Records the crash events of `body` (which gets `db`) in a fresh process. */
-function record(body: string): { kind: string; label: string }[] {
+/** Records the crash events of `body` (which gets `db`) in a fresh process, or kills it at event `killAt`. */
+function record(body: string, options: { killAt?: number; path?: string } = {}): { kind: string; label: string }[] {
+  const mode = options.killAt === undefined ? { mode: "record" } : { mode: "kill", at: options.killAt };
   const script = `
     const { installCrashInstrumentation } = await import(${JSON.stringify(join(import.meta.dirname, "../src/crash/instrument.ts"))});
-    const collect = installCrashInstrumentation(${JSON.stringify(work)}, { mode: "record" }, () => {});
+    const collect = installCrashInstrumentation(${JSON.stringify(work)}, ${JSON.stringify(mode)}, () => {});
     const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(${JSON.stringify(join(work, `${Math.random()}.sqlite`))});
+    const db = new DatabaseSync(${JSON.stringify(options.path ?? join(work, `${Math.random()}.sqlite`))});
     ${body}
     db.close();
     console.log(JSON.stringify(collect().map(({ kind, label }) => ({ kind, label }))));
   `;
+  if (options.killAt !== undefined) {
+    try { execFileSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", script], { stdio: "ignore" }); } catch { /* killed */ }
+    return [];
+  }
   return JSON.parse(execFileSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", script], { encoding: "utf8" }));
 }
 
@@ -58,6 +63,19 @@ describe("crash instrumentation", () => {
     assert.deepEqual(events.map((e) => e.label), [
       "fs.writeFile /a", "fs.promises.writeFile /b", "fs.rename /b → /c", "fs.open /d w", "fs.write (descriptor)", "fs.fsync (descriptor)",
     ]);
+  });
+
+  it("puts a pragma's crash point before anything compiles it", async () => {
+    const body = `db.exec("CREATE TABLE a (x); PRAGMA user_version = 7;"); db.prepare("PRAGMA foreign_keys = ON");`;
+    const events = record(body);
+    assert.deepEqual(events.map((e) => `${e.kind} ${e.label}`), ["sql CREATE TABLE a", "sql PRAGMA user_version", "run run PRAGMA foreign_keys", "close close database"]);
+    const path = join(work, "pragma.sqlite");
+    record(body, { killAt: 1, path });
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(path);
+    assert.equal(db.prepare("PRAGMA user_version").get()!.user_version, 0);
+    assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'a'").get());
+    db.close();
   });
 
   it("keeps literals out of labels", () => {

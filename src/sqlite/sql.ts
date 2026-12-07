@@ -136,3 +136,20 @@ export function normalizeSql(sql: string | null): string | null {
   });
   return out;
 }
+
+/**
+ * For a PRAGMA statement: its label when it sets a value ("PRAGMA
+ * foreign_keys"), null when it only reads. Undefined for any other statement.
+ * Some pragmas take effect while SQLite compiles them, so callers must not
+ * compile a pragma just to find out whether it writes.
+ */
+export function pragmaWrite(sql: string): string | null | undefined {
+  let tokens: Token[];
+  try { tokens = tokenize(sql); } catch { return undefined; }
+  if (!keyword(tokens[0], "PRAGMA")) return undefined;
+  let i = 1;
+  if (tokens[i + 1]?.text === ".") i += 2; // schema.name
+  const name = tokens[i];
+  const next = tokens[i + 1];
+  return next && (next.text === "=" || next.text === "(") ? `PRAGMA ${name?.text ?? ""}` : null;
+}

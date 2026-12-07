@@ -20,7 +20,7 @@ import fs from "node:fs";
 import { resolve, sep } from "node:path";
 import sqlite from "node:sqlite";
 import { syncBuiltinESMExports } from "node:module";
-import { splitStatements, statementLabel } from "../sqlite/sql.ts";
+import { pragmaWrite, splitStatements, statementLabel } from "../sqlite/sql.ts";
 
 export interface CrashEvent {
   readonly index: number;
@@ -165,6 +165,8 @@ export function installCrashInstrumentation(
 
   /** Compiles `sql` once to learn whether it writes; null for a read-only statement. */
   function classify(db: sqlite.DatabaseSync, sql: string): string | null {
+    const pragma = pragmaWrite(sql);
+    if (pragma !== undefined) return pragma; // never compile a pragma early: some act at compile time
     const seen: string[] = [];
     compiling = seen;
     try {
@@ -198,13 +200,16 @@ export function installCrashInstrumentation(
   };
   database.prepare = function (this: sqlite.DatabaseSync, ...args: unknown[]) {
     const tracked = arm(this);
+    const pragma = typeof args[0] === "string" ? pragmaWrite(args[0]) : undefined;
+    // A pragma can take effect while it compiles, so its crash point comes first.
+    if (tracked && pragma) event("run", `run ${pragma}`, this.isTransaction);
     const seen: string[] = [];
     if (tracked && !paused) compiling = seen;
     try {
       const prepared = realPrepare.apply(this, args) as object;
       if (tracked) {
         owners.set(prepared, this);
-        writes.set(prepared, labelOf(seen));
+        writes.set(prepared, pragma === undefined ? labelOf(seen) : pragma);
       }
       return prepared;
     } finally {
