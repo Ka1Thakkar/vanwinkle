@@ -79,31 +79,23 @@ const keyword = (token: Token | undefined, ...words: string[]) =>
 
 /**
  * Splits a script into complete statements (without trailing semicolons).
- * Semicolons inside a trigger body (BEGIN ... END, with CASE ... END inside)
- * do not end the statement.
+ * SQLite's grammar ends every command in a trigger body with ";" and the body
+ * itself with "END", so inside CREATE [TEMP] TRIGGER a semicolon only ends
+ * the statement right after "; END". That holds even when END or BEGIN are
+ * used as names, and CASE ... END needs no special handling.
  */
 export function splitStatements(sql: string): string[] {
   const tokens = tokenize(sql);
   const statements: string[] = [];
   let first = 0;
-  let trigger = false;
-  let depth = 0;
+  const isSemicolon = (token: Token | undefined) => token?.kind === "punct" && token.text === ";";
   for (let t = 0; t < tokens.length; t++) {
-    const token = tokens[t]!;
-    if (t === first || (t === first + 1 && keyword(tokens[first], "CREATE"))) {
-      // CREATE [TEMP|TEMPORARY] TRIGGER
-      const a = tokens[first + 1];
-      const b = tokens[first + 2];
-      trigger = keyword(tokens[first], "CREATE") && (keyword(a, "TRIGGER") || (keyword(a, "TEMP", "TEMPORARY") && keyword(b, "TRIGGER")));
-    }
-    if (trigger && keyword(token, "BEGIN", "CASE")) depth++;
-    else if (trigger && keyword(token, "END")) depth--;
-    if (token.text === ";" && token.kind === "punct" && (!trigger || depth <= 0)) {
-      if (t > first) statements.push(sql.slice(tokens[first]!.start, tokens[t - 1]!.end));
-      first = t + 1;
-      trigger = false;
-      depth = 0;
-    }
+    if (!isSemicolon(tokens[t])) continue;
+    const a = tokens[first + 1];
+    const trigger = keyword(tokens[first], "CREATE") && (keyword(a, "TRIGGER") || (keyword(a, "TEMP", "TEMPORARY") && keyword(tokens[first + 2], "TRIGGER")));
+    if (trigger && !(keyword(tokens[t - 1], "END") && isSemicolon(tokens[t - 2]))) continue;
+    if (t > first) statements.push(sql.slice(tokens[first]!.start, tokens[t - 1]!.end));
+    first = t + 1;
   }
   if (first < tokens.length) statements.push(sql.slice(tokens[first]!.start, tokens.at(-1)!.end));
   return statements;
