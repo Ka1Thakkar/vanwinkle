@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, describe, it } from "node:test";
-import { compareStates, readState } from "../src/sqlite/inspect.ts";
+import { compareStates, readState, type DatabaseState } from "../src/sqlite/inspect.ts";
 
 const directory = mkdtempSync(join(tmpdir(), "vanwinkle-inspect-"));
 after(() => rmSync(directory, { recursive: true, force: true }));
@@ -52,5 +53,44 @@ describe("inspect", () => {
     const a = readState(database("CREATE TABLE t (n INTEGER, b BLOB); INSERT INTO t VALUES (9007199254740993, x'00ff');"));
     const b = readState(database("CREATE TABLE t (n INTEGER, b BLOB); INSERT INTO t VALUES (9007199254740992, x'00ff');"));
     assert.ok(compareStates(a, b).length > 0);
+  });
+});
+
+describe("schema SQL normalisation", () => {
+  it("leaves whitespace and comment markers inside literals alone", () => {
+    const a = readState(database("CREATE TABLE t (x TEXT DEFAULT 'a  b', y TEXT DEFAULT '--')"));
+    const b = readState(database("CREATE TABLE t (x TEXT DEFAULT 'a b', y TEXT DEFAULT '--')"));
+    assert.ok(compareStates(a, b).some((d) => /table t differs/.test(d)));
+    const c = readState(database("CREATE TABLE t (x TEXT DEFAULT 'a  b',  y TEXT DEFAULT '--') -- formatting only"));
+    assert.deepEqual(compareStates(a, c), []);
+  });
+});
+
+describe("generated values", () => {
+  const generated = /7e57ed00-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/gi;
+  const id = () => `7e57ed00${randomUUID().slice(8)}`;
+  function state(childOf: (parents: { a: string; b: string }) => string): DatabaseState {
+    const dir = mkdtempSync(join(tmpdir(), "vanwinkle-generated-"));
+    try {
+      const db = new DatabaseSync(join(dir, "g.sqlite"));
+      const parents = { a: id(), b: id() };
+      db.exec("CREATE TABLE parent (id TEXT PRIMARY KEY, name TEXT); CREATE TABLE child (id TEXT PRIMARY KEY, parent TEXT)");
+      db.prepare("INSERT INTO parent VALUES (?, 'alpha'), (?, 'beta')").run(parents.a, parents.b);
+      db.prepare("INSERT INTO child VALUES (?, ?)").run(id(), childOf(parents));
+      db.close();
+      return readState(join(dir, "g.sqlite"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("match across runs when only the generated values differ", () => {
+    assert.deepEqual(compareStates(state((p) => p.a), state((p) => p.a), { generated }), []);
+  });
+
+  it("still catch a reference to the wrong generated row", () => {
+    const differences = compareStates(state((p) => p.a), state((p) => p.b), { generated });
+    // Each column still has the same values; the rows pair them differently.
+    assert.ok(differences.some((d) => /^(parent|child):/.test(d)), differences.join("\n"));
   });
 });

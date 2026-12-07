@@ -36,23 +36,19 @@ export interface CompareOptions {
   /** Tables (`t`) or columns (`t.c`) that are allowed to differ. */
   readonly ignore?: readonly string[];
   /**
-   * Values the app generated during a run (see `Config.deterministic`). Any
-   * match counts as equal to any other, since two runs generate different ones.
+   * Values the app generated during a run (see `Config.deterministic`). Two
+   * runs generate different ones, so each state numbers its generated values
+   * in a canonical order and those numbers are compared: different values
+   * match, but references between them must line up.
    */
   readonly generated?: RegExp;
 }
 
+export { normalizeSql } from "./sql.ts";
+import { normalizeSql } from "./sql.ts";
+
 const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
 
-export function normalizeSql(sql: string | null): string | null {
-  if (sql === null) return null;
-  return sql
-    .replace(/--[^\n]*/g, " ")
-    .replace(/\s+/g, " ")
-    .replace(/\s*([(),])\s*/g, "$1")
-    .replace(/;$/, "")
-    .trim();
-}
 
 function serialize(value: unknown): string {
   if (value === null) return "n";
@@ -140,15 +136,40 @@ function readTable(db: DatabaseSync, table: string): TableInfo {
  * Digest of a table over a subset of columns, independent of row order and of
  * the columns left out. Rows are compared as a multiset.
  */
-export function tableDigest(table: TableInfo, columns: readonly string[], generated?: RegExp): string {
+export function tableDigest(table: TableInfo, columns: readonly string[]): string {
   const rows: string[] = [];
-  const cell = (c: string, i: number) => {
-    const value = table.cells[c]?.[i] ?? "<missing>";
-    return generated ? value.replace(generated, "<generated>") : value;
-  };
-  for (let i = 0; i < table.rows; i++) rows.push(columns.map((c) => cell(c, i)).join("\u0000"));
+  for (let i = 0; i < table.rows; i++) rows.push(columns.map((c) => table.cells[c]?.[i] ?? "<missing>").join("\u0000"));
   rows.sort();
   return sha(rows.join("\u0001"));
+}
+
+/**
+ * Replaces generated values with `<generated#n>`, numbered by first
+ * appearance: tables by name, rows by their content with generated values
+ * blanked, compared columns in order. The same value gets the same number
+ * everywhere, so references between generated rows survive the renaming.
+ */
+function canonicalize(state: DatabaseState, generated: RegExp, compared: (table: string, column: string) => boolean): Record<string, TableInfo> {
+  const numbers = new Map<string, string>();
+  const tables: Record<string, TableInfo> = {};
+  for (const name of Object.keys(state.tables).sort()) {
+    const table = state.tables[name]!;
+    const columns = table.columns.filter((column) => compared(name, column));
+    const blank = (i: number) => columns.map((c) => table.cells[c]![i]!.replace(generated, "<generated>")).join("\u0000");
+    const order = Array.from({ length: table.rows }, (_, i) => i).sort((x, y) => (blank(x) < blank(y) ? -1 : blank(x) > blank(y) ? 1 : 0));
+    const cells: Record<string, string[]> = Object.fromEntries(table.columns.map((c) => [c, [...table.cells[c]!]]));
+    for (const i of order) {
+      for (const column of columns) {
+        cells[column]![i] = table.cells[column]![i]!.replace(generated, (value) => {
+          const key = value.toLowerCase();
+          if (!numbers.has(key)) numbers.set(key, `<generated#${numbers.size + 1}>`);
+          return numbers.get(key)!;
+        });
+      }
+    }
+    tables[name] = { ...table, cells };
+  }
+  return tables;
 }
 
 const matches = (patterns: readonly string[] | undefined, table: string, column?: string) =>
@@ -177,9 +198,13 @@ export function compareStates(expected: DatabaseState, actual: DatabaseState, op
     }
   }
   if (options.data ?? true) {
-    for (const [name, a] of Object.entries(expected.tables)) {
+    const compared = (table: string, column: string) => !matches(options.volatile, table, column) && !matches(options.ignore, table, column);
+    const g = options.generated;
+    const expectedTables = g ? canonicalize(expected, g, compared) : expected.tables;
+    const actualTables = g ? canonicalize(actual, g, compared) : actual.tables;
+    for (const [name, a] of Object.entries(expectedTables)) {
       if (matches(options.ignore, name)) continue;
-      const b = actual.tables[name];
+      const b = actualTables[name];
       if (!b) {
         if (!schema) differences.push(`table ${name} is gone`);
         continue;
@@ -192,9 +217,8 @@ export function compareStates(expected: DatabaseState, actual: DatabaseState, op
         continue;
       }
       const kept = columns.filter((c) => b.columns.includes(c));
-      const g = options.generated;
-      if (tableDigest(a, kept, g) !== tableDigest(b, kept, g)) {
-        const changed = kept.filter((c) => tableDigest(a, [c], g) !== tableDigest(b, [c], g));
+      if (tableDigest(a, kept) !== tableDigest(b, kept)) {
+        const changed = kept.filter((c) => tableDigest(a, [c]) !== tableDigest(b, [c]));
         differences.push(`${name}: values changed in ${changed.map((c) => `${name}.${c}`).join(", ") || "rows"}`);
       }
     }
