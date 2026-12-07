@@ -144,29 +144,54 @@ export function tableDigest(table: TableInfo, columns: readonly string[]): strin
 }
 
 /**
- * Replaces generated values with `<generated#n>`, numbered by first
- * appearance: tables by name, rows by their content with generated values
- * blanked, compared columns in order. The same value gets the same number
- * everywhere, so references between generated rows survive the renaming.
+ * Replaces generated values with `<generated#n>`. The same value gets the
+ * same number everywhere, so references between generated rows survive the
+ * renaming. Numbers do not depend on row order: in passes, a row whose
+ * content is unique once known numbers are filled in numbers its unknown
+ * values (tables by name, compared columns in order). Only rows that are
+ * still indistinguishable are numbered in sorted order at the end.
  */
 function canonicalize(state: DatabaseState, generated: RegExp, compared: (table: string, column: string) => boolean): Record<string, TableInfo> {
   const numbers = new Map<string, string>();
-  const tables: Record<string, TableInfo> = {};
-  for (const name of Object.keys(state.tables).sort()) {
-    const table = state.tables[name]!;
-    const columns = table.columns.filter((column) => compared(name, column));
-    const blank = (i: number) => columns.map((c) => table.cells[c]![i]!.replace(generated, "<generated>")).join("\u0000");
-    const order = Array.from({ length: table.rows }, (_, i) => i).sort((x, y) => (blank(x) < blank(y) ? -1 : blank(x) > blank(y) ? 1 : 0));
-    const cells: Record<string, string[]> = Object.fromEntries(table.columns.map((c) => [c, [...table.cells[c]!]]));
-    for (const i of order) {
-      for (const column of columns) {
-        cells[column]![i] = table.cells[column]![i]!.replace(generated, (value) => {
-          const key = value.toLowerCase();
-          if (!numbers.has(key)) numbers.set(key, `<generated#${numbers.size + 1}>`);
-          return numbers.get(key)!;
-        });
+  const names = Object.keys(state.tables).sort();
+  const columnsOf = (name: string) => state.tables[name]!.columns.filter((column) => compared(name, column));
+  const render = (value: string, assign: boolean) =>
+    value.replace(generated, (match) => {
+      const key = match.toLowerCase();
+      if (assign && !numbers.has(key)) numbers.set(key, `<generated#${numbers.size + 1}>`);
+      return numbers.get(key) ?? "<generated>";
+    });
+  const key = (name: string, i: number) => columnsOf(name).map((c) => render(state.tables[name]!.cells[c]![i]!, false)).join("\u0000");
+  const pending = new Map(names.map((name) => [name, new Set(
+    Array.from({ length: state.tables[name]!.rows }, (_, i) => i)
+      .filter((i) => columnsOf(name).some((c) => new RegExp(generated.source, generated.flags.replace("g", "")).test(state.tables[name]!.cells[c]![i]!))),
+  )]));
+  const settle = (name: string, i: number) => {
+    for (const column of columnsOf(name)) render(state.tables[name]!.cells[column]![i]!, true);
+    pending.get(name)!.delete(i);
+  };
+  for (let progress = true; progress;) {
+    progress = false;
+    for (const name of names) {
+      const rows = pending.get(name)!;
+      if (!rows.size) continue;
+      const all = Array.from({ length: state.tables[name]!.rows }, (_, i) => key(name, i));
+      const counts = new Map<string, number>();
+      for (const k of all) counts.set(k, (counts.get(k) ?? 0) + 1);
+      for (const i of [...rows].sort((x, y) => (all[x]! < all[y]! ? -1 : all[x]! > all[y]! ? 1 : 0))) {
+        if (counts.get(all[i]!) === 1) { settle(name, i); progress = true; }
       }
     }
+  }
+  for (const name of names) {
+    const rows = [...pending.get(name)!].sort((x, y) => { const a = key(name, x); const b = key(name, y); return a < b ? -1 : a > b ? 1 : 0; });
+    for (const i of rows) settle(name, i);
+  }
+  const tables: Record<string, TableInfo> = {};
+  for (const name of names) {
+    const table = state.tables[name]!;
+    const cells: Record<string, string[]> = Object.fromEntries(table.columns.map((c) => [c, [...table.cells[c]!]]));
+    for (const column of columnsOf(name)) cells[column] = table.cells[column]!.map((value) => render(value, true));
     tables[name] = { ...table, cells };
   }
   return tables;

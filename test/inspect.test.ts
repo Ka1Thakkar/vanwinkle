@@ -88,6 +88,27 @@ describe("generated values", () => {
     assert.deepEqual(compareStates(state((p) => p.a), state((p) => p.a), { generated }), []);
   });
 
+  it("do not depend on row order when references tell rows apart", () => {
+    function ordered(parentsFirst: "a" | "b"): DatabaseState {
+      const dir = mkdtempSync(join(tmpdir(), "vanwinkle-generated-"));
+      try {
+        const db = new DatabaseSync(join(dir, "g.sqlite"));
+        const parents = { a: id(), b: id() };
+        // The parent table is numbered first (by name), and its rows tie once ids are blanked.
+        db.exec("CREATE TABLE parent (id TEXT); CREATE TABLE zchild (name TEXT, parent TEXT)");
+        const insert = db.prepare("INSERT INTO parent VALUES (?)");
+        for (const which of parentsFirst === "a" ? (["a", "b"] as const) : (["b", "a"] as const)) insert.run(parents[which]);
+        db.prepare("INSERT INTO zchild VALUES ('kid', ?)").run(parents.a);
+        db.close();
+        return readState(join(dir, "g.sqlite"));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+    // Random ids decide the tied rows' order, so try several times.
+    for (let i = 0; i < 12; i++) assert.deepEqual(compareStates(ordered("a"), ordered("b"), { generated }), []);
+  });
+
   it("still catch a reference to the wrong generated row", () => {
     const differences = compareStates(state((p) => p.a), state((p) => p.b), { generated });
     // Each column still has the same values; the rows pair them differently.
