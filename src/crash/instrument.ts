@@ -3,9 +3,13 @@
  * release's code is imported, and turns every durable action that touches the
  * work directory into a numbered event:
  *
- * - each SQL action reported by SQLite's authorizer during `exec` (one or more per statement)
- * - each run of a prepared statement
- * - each mutating `node:fs` call on a path inside the work directory
+ * - each statement that writes, just before it runs: `exec` scripts are run
+ *   one statement at a time, and prepared statements on every run
+ *   (callbacks while SQLite compiles one statement are one crash point:
+ *   nothing reaches disk until it runs)
+ * - each mutating `node:fs` call on a path inside the work directory (sync,
+ *   callback and promise forms), and writes through descriptors opened there;
+ *   write streams and async file handles get one point when they open
  * - each close of a database connection
  *
  * In "record" mode the events are collected. In "kill" mode the process
@@ -16,6 +20,7 @@ import fs from "node:fs";
 import { resolve, sep } from "node:path";
 import sqlite from "node:sqlite";
 import { syncBuiltinESMExports } from "node:module";
+import { splitStatements, statementLabel } from "../sqlite/sql.ts";
 
 export interface CrashEvent {
   readonly index: number;
@@ -72,24 +77,62 @@ export function installCrashInstrumentation(
     events.push(next);
   }
 
-  // node:fs: patch the shared module object, then sync the ESM named exports.
+  // node:fs: patch the shared module objects (fs and fs.promises), then sync
+  // the ESM named exports. The event fires when the call starts, before the
+  // operation, for the sync, callback and promise forms alike.
   const fsAny = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
-  for (const name of MUTATING_FS) {
-    const real = fsAny[name];
-    if (typeof real !== "function") continue;
-    fsAny[name] = function (this: unknown, ...args: unknown[]) {
-      const touched = args.slice(0, name === "renameSync" || name === "copyFileSync" || name === "cpSync" ? 2 : 1);
-      if (touched.some(inside)) event("fs", `fs.${name} ${touched.map((p) => String(p).slice(root.length - 1)).join(" → ")}`, false);
+  const promises = fs.promises as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const twoPaths = new Set(["rename", "copyFile", "cp", "symlink", "link"]);
+  const relative = (path: unknown) => String(path instanceof URL ? path.pathname : path).slice(root.length - 1);
+  const opensForWrite = (flags: unknown) =>
+    typeof flags === "number" ? (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) !== 0 : /[wa+]/.test(String(flags ?? "r"));
+  function wrap(target: Record<string, (...args: unknown[]) => unknown>, name: string, base: string, prefix: string): void {
+    const real = target[name];
+    if (typeof real !== "function") return;
+    target[name] = function (this: unknown, ...args: unknown[]) {
+      const touched = args.slice(0, twoPaths.has(base) ? 2 : 1);
+      if (touched.some(inside)) event("fs", `${prefix}${base} ${touched.map(relative).join(" → ")}`, false);
       return real.apply(this, args);
     };
   }
+  for (const base of MUTATING_FS.map((name) => name.replace(/Sync$/, ""))) {
+    wrap(fsAny, `${base}Sync`, base, "fs.");
+    wrap(fsAny, base, base, "fs.");
+    wrap(promises, base, base, "fs.promises.");
+  }
+  // Opening for write; writes through descriptors opened here count too.
+  const descriptors = new Set<number>();
   const realOpenSync = fs.openSync;
   fsAny.openSync = function (this: unknown, ...args: unknown[]) {
-    const flags = args[1];
-    const writes = typeof flags === "number" ? (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) !== 0 : /[wa+]/.test(String(flags ?? "r"));
-    if (writes && inside(args[0])) event("fs", `fs.openSync ${String(args[0]).slice(root.length - 1)} ${String(flags)}`, false);
-    return (realOpenSync as (...a: unknown[]) => number).apply(this, args);
+    const tracked = opensForWrite(args[1]) && inside(args[0]);
+    if (tracked) event("fs", `fs.open ${relative(args[0])} ${String(args[1])}`, false);
+    const fd = (realOpenSync as (...a: unknown[]) => number).apply(this, args);
+    if (tracked) descriptors.add(fd);
+    return fd;
   };
+  for (const name of ["writeSync", "fsyncSync", "fdatasyncSync", "ftruncateSync"]) {
+    const real = fsAny[name];
+    if (typeof real !== "function") continue;
+    fsAny[name] = function (this: unknown, ...args: unknown[]) {
+      if (descriptors.has(args[0] as number)) event("fs", `fs.${name.replace(/Sync$/, "")} (descriptor)`, false);
+      return real.apply(this, args);
+    };
+  }
+  const realCloseSync = fs.closeSync;
+  fsAny.closeSync = function (this: unknown, ...args: unknown[]) {
+    descriptors.delete(args[0] as number);
+    return (realCloseSync as (...a: unknown[]) => unknown).apply(this, args);
+  };
+  // Coarse: one point when a write stream or an async handle opens, not per write.
+  for (const [target, name, prefix] of [[fsAny, "createWriteStream", "fs."], [fsAny, "open", "fs."], [promises, "open", "fs.promises."]] as const) {
+    const real = target[name];
+    if (typeof real !== "function") continue;
+    target[name] = function (this: unknown, ...args: unknown[]) {
+      const writing = name === "createWriteStream" || opensForWrite(typeof args[1] === "function" ? undefined : args[1]);
+      if (writing && inside(args[0])) event("fs", `${prefix}${name} ${relative(args[0])}`, false);
+      return real.apply(this, args);
+    };
+  }
   syncBuiltinESMExports();
 
   // node:sqlite: patch prototypes (swapping the exported class does not reach importers).
@@ -97,6 +140,9 @@ export function installCrashInstrumentation(
   const statement = sqlite.StatementSync.prototype as unknown as Record<string, (...args: unknown[]) => unknown>;
   const armed = new WeakMap<object, boolean>();
   const owners = new WeakMap<object, sqlite.DatabaseSync>();
+  /** What compiling a statement reported: whether it writes, and a label. */
+  const writes = new WeakMap<object, string | null>();
+  let compiling: string[] | null = null;
 
   function arm(db: sqlite.DatabaseSync): boolean {
     let tracked = armed.get(db);
@@ -107,40 +153,71 @@ export function installCrashInstrumentation(
     armed.set(db, tracked);
     if (tracked) {
       db.setAuthorizer((action: number, first: string | null, second: string | null) => {
-        const name = ACTIONS[action];
+        // PRAGMA reports (name, value): only a pragma with a value writes.
+        const name = action === 19 && second === null ? undefined : ACTIONS[action];
         const subject = action === 26 ? second : first; // ALTER TABLE reports (schema, table)
-        if (name) event("sql", `${name}${subject ? ` ${subject}` : ""}`, db.isTransaction);
+        if (name && compiling) compiling.push(`${name}${subject ? ` ${subject}` : ""}`);
         return sqlite.constants.SQLITE_OK;
       });
     }
     return tracked;
   }
 
+  /** Compiles `sql` once to learn whether it writes; null for a read-only statement. */
+  function classify(db: sqlite.DatabaseSync, sql: string): string | null {
+    const seen: string[] = [];
+    compiling = seen;
+    try {
+      realPrepare.call(db, sql);
+    } catch {
+      return statementLabel(sql); // let the real run report the error; count it as a write
+    } finally {
+      compiling = null;
+    }
+    return labelOf(seen);
+  }
+
   const realExec = database.exec!;
-  database.exec = function (this: sqlite.DatabaseSync, ...args: unknown[]) {
-    arm(this);
-    return realExec.apply(this, args);
-  };
   const realPrepare = database.prepare!;
+  database.exec = function (this: sqlite.DatabaseSync, ...args: unknown[]) {
+    if (!arm(this) || paused || typeof args[0] !== "string") return realExec.apply(this, args);
+    let statements: string[];
+    try {
+      statements = splitStatements(args[0]);
+    } catch {
+      event("sql", "exec (unsplittable script)", this.isTransaction);
+      return realExec.apply(this, args);
+    }
+    for (const sql of statements) {
+      const label = classify(this, sql);
+      if (label !== null) event("sql", label, this.isTransaction);
+      paused++;
+      try { realExec.call(this, sql); } finally { paused--; }
+    }
+    return undefined;
+  };
   database.prepare = function (this: sqlite.DatabaseSync, ...args: unknown[]) {
     const tracked = arm(this);
-    paused++; // authorizer callbacks at prepare time are reported when the statement runs
+    const seen: string[] = [];
+    if (tracked && !paused) compiling = seen;
     try {
       const prepared = realPrepare.apply(this, args) as object;
-      if (tracked) owners.set(prepared, this);
+      if (tracked) {
+        owners.set(prepared, this);
+        writes.set(prepared, labelOf(seen));
+      }
       return prepared;
     } finally {
-      paused--;
+      compiling = null;
     }
   };
   for (const method of ["run", "get", "all", "iterate"]) {
     const real = statement[method]!;
     statement[method] = function (this: sqlite.StatementSync, ...args: unknown[]) {
       const owner = owners.get(this);
-      if (owner && !/^\s*(SELECT|WITH|PRAGMA\s+\w+\s*$)/i.test(this.sourceSQL)) {
-        event("run", `run ${this.sourceSQL.replace(/\s+/g, " ").slice(0, 80)}`, owner.isTransaction);
-      }
-      paused++; // nested authorizer callbacks belong to this event
+      const label = writes.get(this);
+      if (owner && label) event("run", `run ${label}`, owner.isTransaction);
+      paused++;
       try { return real.apply(this, args); } finally { paused--; }
     };
   }
@@ -151,6 +228,12 @@ export function installCrashInstrumentation(
   };
 
   return () => events;
+}
+
+/** The most telling action of a statement: SQLite's own schema-table writes come first, so skip them. */
+function labelOf(actions: readonly string[]): string | null {
+  if (!actions.length) return null;
+  return actions.find((action) => !/ sqlite_(temp_)?master$| sqlite_schema$/.test(action)) ?? actions[0]!;
 }
 
 /** Labels must match between runs, so random names (UUIDs, long hex) become placeholders. */
