@@ -108,6 +108,18 @@ vanwinkle fixtures verify    # hashes intact, no schema version missing a fixtur
 vanwinkle check              # every check; --checks crash,retreat for a subset
 ```
 
+## Research basis
+
+Pillai et al., [*All File Systems Are Not Created Equal: On the Complexity of
+Crafting Crash-Consistent Applications* (OSDI 2014)](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/pillai)
+introduces ALICE, a framework for finding application crash-consistency bugs.
+Its trace-and-replay approach informs vanwinkle's planned later stages:
+syscall trace replay to construct migration crash states, followed by opt-in
+power-loss testing that explores dropped or reordered unsynced writes.
+Neither is implemented yet. Today's logical-event instrumentation reruns
+migrations with SIGKILL at selected points; it tests process crashes, not
+power loss or filesystem persistence guarantees.
+
 ## Development
 
 ```sh
