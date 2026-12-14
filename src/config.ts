@@ -87,6 +87,15 @@ export interface Config {
      * where the app was swiped away. Needs a release that uses WAL.
      */
     readonly walPending?: number;
+    /**
+     * Also capture a `synthesized` fixture per schema version: the release
+     * creates an empty database, then every table gets `rows` rows (default
+     * 7, so every value in the pool lands in every column) of awkward values
+     * that satisfy the schema. Above 7, key columns run out of distinct
+     * values and extra rows are dropped. The app might never
+     * write such rows, so treat their findings as leads, not proof.
+     */
+    readonly synthesize?: boolean | { readonly rows?: number };
   };
   /** Databases captured from real installs, checked like fixtures. */
   readonly captured?: readonly CapturedFixture[];

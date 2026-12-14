@@ -11,6 +11,9 @@
 //                         seems to exist already, counting a leftover temp
 //                         file as one, so leftovers never multiply
 //   dropPinned: true      migration 3 forgets to copy one column
+//   doubleIds: true       migration 3 copies ids through a double, as code
+//                         that moves rows through JavaScript numbers does, so
+//                         ids above 2^53 change
 //   freshSchema: true     new installs use a hand-written schema that is
 //                         missing an index the migrations create
 //   stamp: true           records each schema version it reaches with a random
@@ -33,7 +36,7 @@ export const migrations = [
   },
   {
     version: 3,
-    sql: (dropPinned) => `
+    sql: (dropPinned, doubleIds) => `
       CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
       ALTER TABLE notes RENAME TO notes_v2;
       CREATE TABLE notes (
@@ -44,7 +47,7 @@ export const migrations = [
       );
       ${dropPinned
         ? "INSERT INTO notes (id, body) SELECT id, body FROM notes_v2;"
-        : "INSERT INTO notes (id, body, pinned) SELECT id, body, pinned FROM notes_v2;"}
+        : `INSERT INTO notes (id, body, pinned) SELECT ${doubleIds ? "CAST(CAST(id AS REAL) AS INTEGER)" : "id"}, body, pinned FROM notes_v2;`}
       DROP TABLE notes_v2;
       CREATE INDEX notes_pinned ON notes(pinned);`,
   },
@@ -67,12 +70,13 @@ export function makeApp(options) {
     backup = false,
     backupOnce = false,
     dropPinned = false,
+    doubleIds = false,
     freshSchema = false,
     stamp = false,
     clearStaleWal = false,
   } = options;
   const available = migrations.filter((migration) => migration.version <= version);
-  const sqlFor = (migration) => (typeof migration.sql === "function" ? migration.sql(dropPinned) : migration.sql);
+  const sqlFor = (migration) => (typeof migration.sql === "function" ? migration.sql(dropPinned, doubleIds) : migration.sql);
 
   function migrate(db, path) {
     const current = Number(db.prepare("PRAGMA user_version").get().user_version);

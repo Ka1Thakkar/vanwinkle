@@ -6,6 +6,7 @@ import { loadConfig, releaseModule, type LoadedConfig, type Release } from "./co
 import { Scratch, sha256File } from "./files.ts";
 import { runChild } from "./runtime/node.ts";
 import { compareStates, readState } from "./sqlite/inspect.ts";
+import { synthesizeRows, type SynthesisResult } from "./synthesize.ts";
 
 export interface FixtureEntry {
   readonly id: string;
@@ -13,7 +14,10 @@ export interface FixtureEntry {
   readonly schemaVersion: number;
   readonly file: string;
   readonly sha256: string;
-  readonly kind: "seeded";
+  /** `seeded` by the release's own code, or `synthesized` from its schema alone. */
+  readonly kind: "seeded" | "synthesized";
+  /** For synthesized fixtures: rows added per table, and tables left empty with the reason. */
+  readonly synthesized?: SynthesisResult;
   /**
    * `wal-pending`: the release was killed before it closed the database, so
    * committed data is still in `wal` and was never checkpointed into `file`.
@@ -54,15 +58,18 @@ export function fixtureReleases(loaded: LoadedConfig): Release[] {
 interface WantedFixture {
   readonly id: string;
   readonly release: Release;
-  readonly variant?: "wal-pending";
+  readonly variant?: "wal-pending" | "synthesized";
 }
 
 /** Every fixture the config asks for: one per schema version, plus `wal-pending` ones for the newest. */
 function wantedFixtures(loaded: LoadedConfig): WantedFixture[] {
   const releases = fixtureReleases(loaded);
   const walPending = Math.max(0, loaded.config.fixtures?.walPending ?? 0);
+  const synthesize = loaded.config.fixtures?.synthesize;
   return [
     ...releases.map((release) => ({ id: `schema-${release.schemaVersion}`, release })),
+    ...(synthesize ? releases : [])
+      .map((release) => ({ id: `schema-${release.schemaVersion}-synthesized`, release, variant: "synthesized" as const })),
     ...releases.slice(Math.max(0, releases.length - walPending))
       .map((release) => ({ id: `schema-${release.schemaVersion}-wal-pending`, release, variant: "wal-pending" as const })),
   ];
@@ -109,7 +116,9 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
       const work = scratch.directory("capture");
       const dbPath = join(work, loaded.database);
       const abandon = variant === "wal-pending";
-      const { result } = await runChild({ configPath: loaded.path, releaseId: release.id, modulePath: await releaseModule(loaded, release), dbPath, workDir: work, op: "seed", abandon });
+      const synthetic = variant === "synthesized";
+      // A synthesized fixture starts from the empty database the release creates on first open.
+      const { result } = await runChild({ configPath: loaded.path, releaseId: release.id, modulePath: await releaseModule(loaded, release), dbPath, workDir: work, op: synthetic ? "open" : "seed", abandon });
       if (result.status !== "ok") {
         throw new Error(`Capturing ${id} with ${release.id} failed: ${"message" in result ? result.message : result.status}`);
       }
@@ -117,6 +126,13 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
         const problem = walPendingProblem(scratch, dbPath);
         if (problem) throw new Error(`Capturing ${id} with ${release.id}: ${problem}`);
       } else {
+        checkpoint(dbPath);
+      }
+      let synthesized: SynthesisResult | undefined;
+      if (synthetic) {
+        if (!existsSync(dbPath)) throw new Error(`Capturing ${id}: ${release.id} did not create ${loaded.database} when opened`);
+        const options = loaded.config.fixtures?.synthesize;
+        synthesized = synthesizeRows(dbPath, typeof options === "object" ? options.rows : undefined);
         checkpoint(dbPath);
       }
       const sidecars = [];
@@ -137,8 +153,9 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
       freeze(dbPath, join(directory, file));
       fixtures.push({
         id, release: release.id, schemaVersion: release.schemaVersion, file,
-        sha256: sha256File(join(directory, file)), kind: "seeded",
-        ...(variant ? { variant } : {}),
+        sha256: sha256File(join(directory, file)), kind: synthetic ? "synthesized" : "seeded",
+        ...(variant === "wal-pending" ? { variant } : {}),
+        ...(synthesized ? { synthesized } : {}),
         ...(wal ? { wal } : {}),
         ...(sidecars.length ? { sidecars } : {}),
         sqliteVersion: process.versions.sqlite ?? "unknown", createdAt: new Date().toISOString(),
@@ -147,7 +164,8 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
   } finally {
     scratch.dispose();
   }
-  fixtures.sort((a, b) => a.schemaVersion - b.schemaVersion || (a.variant ? 1 : 0) - (b.variant ? 1 : 0));
+  const order = (fixture: FixtureEntry) => (fixture.kind === "synthesized" ? 2 : fixture.variant ? 1 : 0);
+  fixtures.sort((a, b) => a.schemaVersion - b.schemaVersion || order(a) - order(b));
   const next: FixtureManifest = { subject: loaded.config.subject, fixtures };
   if (JSON.stringify(next.fixtures) !== JSON.stringify(manifest.fixtures)) {
     const temporary = join(directory, `manifest.json.partial-${process.pid}`);

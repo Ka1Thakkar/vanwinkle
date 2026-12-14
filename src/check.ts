@@ -221,7 +221,17 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
       fail("upgrade", `user_version is ${after.pragmas.userVersion} after upgrading, expected ${target.schemaVersion}`);
     }
     for (const problem of healthProblems(after)) fail("upgrade", problem);
-    for (const problem of invariantFailures(context, golden, fixture.private)) fail("upgrade", problem);
+    // An invariant the fixture already breaks says nothing about the upgrade, unless the upgrade makes it worse.
+    const already = new Map(invariantResults(context, base).map((result) => [result.name, result]));
+    for (const result of invariantResults(context, golden)) {
+      const was = already.get(result.name);
+      const shown = result.error ?? `fails for ${result.rows} rows${fixture.private || !result.example ? "" : `, e.g. ${result.example}`}`;
+      if (result.error) fail("upgrade", `invariant "${result.name}" could not run: ${result.error}`);
+      else if (!result.rows) continue;
+      else if (was && !was.error && result.rows <= was.rows) {
+        findings.push({ check: "upgrade", severity: "warn", fixture: fixture.id, message: `invariant "${result.name}" ${shown}, but it already failed for ${was.rows} rows before upgrading` });
+      } else fail("upgrade", `invariant "${result.name}" ${shown}`);
+    }
   }
 
   if (enabled.has("preservation")) {
@@ -277,19 +287,28 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   return golden;
 }
 
-function invariantFailures(context: Context, directory: string, hidden = false): string[] {
+interface InvariantResult {
+  readonly name: string;
+  /** Rows the invariant's query returned: the rows that break it. */
+  readonly rows: number;
+  readonly example?: string;
+  readonly error?: string;
+}
+
+function invariantResults(context: Context, directory: string): InvariantResult[] {
   const invariants = context.loaded.config.invariants ?? [];
   if (!invariants.length) return [];
   const copy = context.scratch.copy(directory, "invariants");
   const db = new DatabaseSync(join(copy, context.loaded.database));
   try {
-    return invariants.flatMap((invariant) => {
+    return invariants.map((invariant) => {
       try {
-        const rows = db.prepare(invariant.sql).all();
-        if (!rows.length) return [];
-        return [`invariant "${invariant.name}" fails for ${rows.length} rows${hidden ? "" : `, e.g. ${short(rows[0])}`}`];
+        const statement = db.prepare(invariant.sql);
+        statement.setReadBigInts(true);
+        const rows = statement.all();
+        return { name: invariant.name, rows: rows.length, example: rows.length ? short(rows[0]) : undefined };
       } catch (error) {
-        return [`invariant "${invariant.name}" could not run: ${(error as Error).message}`];
+        return { name: invariant.name, rows: 0, error: (error as Error).message };
       }
     });
   } finally {

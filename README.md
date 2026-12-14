@@ -105,6 +105,24 @@ This catches, for example, an app that deletes a "stale" `-wal` on startup
 and loses that data. Capture fails if the
 release does not use WAL, or if nothing was left pending.
 
+### Synthesized fixtures
+
+Seeds only write what you thought of. `synthesize` adds a fixture per schema
+version that the release creates empty and vanwinkle fills from the schema
+alone: 7 rows per table, every column drawn from awkward values (NULL, empty
+text, 0, -1, integers past 2^53 and up to 2^63-1, unicode, long text, `{}`),
+parents before children, with foreign keys and CHECK constraints enforced.
+
+```ts
+fixtures: { dir: "./fixtures", synthesize: true },
+```
+
+This catches, for example, a migration that moves ids through JavaScript
+numbers and rounds the large ones. The rows are valid for the schema but
+maybe not for the app, so they are labelled (`schema-N-synthesized`) and the
+manifest lists what each table got. An invariant that a fixture already
+breaks before the upgrade is a warning, not a failure, for every fixture.
+
 ### Real databases
 
 `captured` adds databases from real installs, such as a copy of your own

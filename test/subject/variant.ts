@@ -6,6 +6,7 @@ interface AppOptions {
   readonly backup?: boolean;
   readonly backupOnce?: boolean;
   readonly dropPinned?: boolean;
+  readonly doubleIds?: boolean;
   readonly freshSchema?: boolean;
   readonly stamp?: boolean;
   readonly clearStaleWal?: boolean;
@@ -41,7 +42,11 @@ export function variant(bugs: AppOptions = {}, overrides: Partial<Config> = {}):
           db.exec("UPDATE notes SET tag_id = 1 WHERE id = 3");
         }
       },
-      probe: (handle: Handle) => handle.db.prepare("SELECT id, body FROM notes ORDER BY id").all(),
+      probe: (handle: Handle) => {
+        const statement = handle.db.prepare("SELECT id, body FROM notes ORDER BY id");
+        statement.setReadBigInts(true);
+        return statement.all();
+      },
     },
     invariants: [{ name: "note bodies are never empty", sql: "SELECT id FROM notes WHERE trim(body) = ''" }],
     ...overrides,
