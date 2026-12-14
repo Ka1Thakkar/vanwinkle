@@ -187,12 +187,15 @@ describe("releases from git history", () => {
     assert.equal(report.target, `head@${commits.bHead!.slice(0, 7)}`);
     const failures = report.findings.filter((f) => f.severity === "fail");
     const describe = failures.map((f) => `${f.check} ${f.fixture}: ${f.message}`).join("\n");
-    // The one planted problem: migration 2 was edited after v2 shipped.
-    assert.equal(failures.length, 1, describe);
-    assert.equal(failures[0]!.check, "same-version", describe);
-    assert.match(failures[0]!.message, new RegExp(`v2@${commits.a2!.slice(0, 7)} and v2-last@${commits.a2edit!.slice(0, 7)}.*notes_body`, "s"));
-    // The interrupted backup's temp file is seen, so fs calls in the bundle were instrumented.
-    assert.ok(report.findings.some((f) => f.check === "crash" && /\.tmp/.test(f.message)), JSON.stringify(report.findings));
+    // The planted problem: migration 2 was edited after v2 shipped.
+    const others = failures.filter((f) => f.check !== "crash");
+    assert.equal(others.length, 1, describe);
+    assert.equal(others[0]!.check, "same-version", describe);
+    assert.match(others[0]!.message, new RegExp(`v2@${commits.a2!.slice(0, 7)} and v2-last@${commits.a2edit!.slice(0, 7)}.*notes_body`, "s"));
+    // The backup's uuid-named temp file piles up across interrupted upgrades. Seeing it
+    // also shows fs calls in the bundle were instrumented.
+    const crashes = failures.filter((f) => f.check === "crash");
+    assert.ok(crashes.length > 0 && crashes.every((f) => /files pile up: .*\.tmp/.test(f.message)), describe);
     assert.ok(report.stats.crashPoints > 0);
   });
 

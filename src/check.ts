@@ -401,7 +401,15 @@ async function checkCrashes(
         add("fail", `after a crash and reopen, the database differs from an uninterrupted upgrade: ${difference}`, point);
       }
       const litter = appFiles(recovered, loaded.database).filter((name) => !goldenFiles.includes(name));
-      if (litter.length) add("warn", `files left behind after recovery: ${litter.join(", ")}`, point);
+      if (litter.length) {
+        const shown = (names: readonly string[]) => (fixture.private ? names.map(redactPrivate) : names).join(", ");
+        const twice = await litterAfterSecondCrash(context, crashed, point, goldenFiles);
+        if (twice && twice.length > litter.length) {
+          add("fail", `files pile up: ${litter.length} left behind after one crash here and recovery, ${twice.length} after two (${shown(twice)}); every interrupted upgrade adds more`, point);
+        } else {
+          add("warn", `files left behind after recovery: ${shown(litter)}`, point);
+        }
+      }
     }
 
     // Retreat: the user goes back to the release they had. It must refuse cleanly or see its own data intact.
@@ -422,6 +430,24 @@ async function checkCrashes(
       add("fail", `${fixtureRelease.id} cannot open the crashed database: ${why(retreat)}`, point);
     }
   });
+}
+
+/**
+ * Crashes the target a second time at the same point (matched by label),
+ * starting from the already crashed database, then recovers. Returns the
+ * leftover files, or undefined when the point is not reached again.
+ */
+async function litterAfterSecondCrash(context: Context, crashed: string, point: CrashEvent, goldenFiles: readonly string[]): Promise<string[] | undefined> {
+  const { loaded } = context;
+  const record = await open(context, loaded.target, context.scratch.copy(crashed, "record-again"), { crash: { mode: "record" } });
+  if (record.result.status !== "ok" || !record.result.events) return undefined;
+  const again = record.result.events.find((event) => event.label === point.label);
+  if (!again) return undefined;
+  const directory = context.scratch.copy(crashed, "crash-again");
+  const killed = await open(context, loaded.target, directory, { crash: { mode: "kill", at: again.index } });
+  if (killed.result.status !== "killed") return undefined;
+  if ((await open(context, loaded.target, directory)).result.status !== "ok") return undefined;
+  return appFiles(directory, loaded.database).filter((name) => !goldenFiles.includes(name));
 }
 
 /**

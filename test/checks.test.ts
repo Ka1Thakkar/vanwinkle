@@ -66,10 +66,18 @@ describe("checks against the synthetic notes app", { concurrency: true }, () => 
     assert.deepEqual(failures(deterministic), [], describeAll(deterministic));
   });
 
-  it("crash reports leftover files from an interrupted backup as a warning, not a failure", async () => {
+  it("crash fails when leftover files pile up with every interrupted upgrade", async () => {
+    // The backup's temp file has a new random name each time, and nothing removes old ones.
     const findings = await run("backup", ["crash"]);
-    assert.equal(failures(findings).length, 0, describeAll(findings));
-    assert.ok(findings.some((f) => f.severity === "warn" && /\.tmp/.test(f.message)), describeAll(findings));
+    const pileUp = failures(findings, "crash").filter((f) => /files pile up: 1 left behind after one crash .*, 2 after two/.test(f.message));
+    assert.ok(pileUp.length > 0, describeAll(findings));
+    assert.deepEqual(failures(findings).filter((f) => !pileUp.includes(f)), [], describeAll(findings));
     assert.ok(!findings.some((f) => /drifted|not reached/.test(f.message)), describeAll(findings));
+  });
+
+  it("crash only warns about leftover files that do not grow", async () => {
+    const findings = await run("backuponce", ["crash"]);
+    assert.deepEqual(failures(findings), [], describeAll(findings));
+    assert.ok(findings.some((f) => f.severity === "warn" && /files left behind after recovery: .*\.tmp/.test(f.message)), describeAll(findings));
   });
 });

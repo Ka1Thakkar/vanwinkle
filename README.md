@@ -28,6 +28,11 @@ inside each transaction. vanwinkle records one upgrade run, then reruns it
 once per point in a fresh process that kills itself (SIGKILL) at that point.
 This tests process crashes, not power loss.
 
+Files the app leaves next to the database after a crash and recovery are a
+warning (`--strict` makes warnings fail). If crashing at the same point a
+second time leaves more of them, it is a failure: on a real device they
+would keep piling up.
+
 ## Usage
 
 ```ts

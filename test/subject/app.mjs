@@ -7,6 +7,9 @@
 //   refuseNewer: false    an old release happily opens a newer database
 //   backup: true          a pre-upgrade backup via VACUUM INTO + rename, which
 //                         leaves a temp file behind if killed in between
+//   backupOnce: true      like backup, but skips it when one for this version
+//                         seems to exist already, counting a leftover temp
+//                         file as one, so leftovers never multiply
 //   dropPinned: true      migration 3 forgets to copy one column
 //   freshSchema: true     new installs use a hand-written schema that is
 //                         missing an index the migrations create
@@ -17,7 +20,8 @@
 //                         "stale", which throws away committed data that a
 //                         killed app never checkpointed
 import { randomUUID } from "node:crypto";
-import { existsSync, renameSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export const migrations = [
@@ -61,6 +65,7 @@ export function makeApp(options) {
     transactional = true,
     refuseNewer = true,
     backup = false,
+    backupOnce = false,
     dropPinned = false,
     freshSchema = false,
     stamp = false,
@@ -80,8 +85,10 @@ export function makeApp(options) {
       db.exec(`BEGIN; ${freshSchemaV3} PRAGMA user_version = 3; COMMIT;`);
       return 3;
     }
-    if (backup && current > 0 && path !== ":memory:") {
-      const temporary = `${path}.${randomUUID()}.tmp`;
+    const alreadyBackedUp = () => backupOnce
+      && readdirSync(dirname(path)).some((name) => name.startsWith(`${basename(path)}.before-${current}`));
+    if ((backup || backupOnce) && current > 0 && path !== ":memory:" && !alreadyBackedUp()) {
+      const temporary = `${path}.before-${current}.${randomUUID()}.tmp`;
       db.prepare("VACUUM INTO ?").run(temporary);
       renameSync(temporary, `${path}.before-${current}`);
     }

@@ -4,6 +4,7 @@ interface AppOptions {
   readonly transactional?: boolean;
   readonly refuseNewer?: boolean;
   readonly backup?: boolean;
+  readonly backupOnce?: boolean;
   readonly dropPinned?: boolean;
   readonly freshSchema?: boolean;
   readonly stamp?: boolean;
