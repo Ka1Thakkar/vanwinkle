@@ -7,6 +7,7 @@ interface AppOptions {
   readonly dropPinned?: boolean;
   readonly freshSchema?: boolean;
   readonly stamp?: boolean;
+  readonly clearStaleWal?: boolean;
 }
 
 interface Handle {

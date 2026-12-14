@@ -13,8 +13,11 @@
 //   stamp: true           records each schema version it reaches with a random
 //                         id and a timestamp, in its own write after the
 //                         migrations (not a bug: values differ on every run)
+//   clearStaleWal: true   deletes a leftover -wal file before opening, as
+//                         "stale", which throws away committed data that a
+//                         killed app never checkpointed
 import { randomUUID } from "node:crypto";
-import { existsSync, renameSync } from "node:fs";
+import { existsSync, renameSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 export const migrations = [
@@ -61,6 +64,7 @@ export function makeApp(options) {
     dropPinned = false,
     freshSchema = false,
     stamp = false,
+    clearStaleWal = false,
   } = options;
   const available = migrations.filter((migration) => migration.version <= version);
   const sqlFor = (migration) => (typeof migration.sql === "function" ? migration.sql(dropPinned) : migration.sql);
@@ -103,6 +107,7 @@ export function makeApp(options) {
   return {
     open(path) {
       const isNew = path === ":memory:" || !existsSync(path);
+      if (clearStaleWal && path !== ":memory:") rmSync(`${path}-wal`, { force: true });
       const db = new DatabaseSync(path);
       try {
         db.exec("PRAGMA foreign_keys = ON");

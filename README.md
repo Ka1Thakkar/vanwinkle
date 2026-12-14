@@ -77,13 +77,31 @@ export default defineConfig({
 });
 ```
 
+### Apps killed with data in the WAL
+
+Phones kill apps without warning, so many users' databases have committed
+data that sits in the WAL and was never checkpointed into the main file. A
+clean fixture never has that. `walPending` adds a fixture for each of the
+newest schema versions where the release seeds the database and is killed
+before it closes it:
+
+```ts
+fixtures: { dir: "./fixtures", walPending: 3 },
+```
+
+The WAL is frozen beside the main file under its own name (`schema-N-wal-pending.wal`)
+and installed as `-wal` for each check, so the upgrade has to recover it.
+This catches, for example, an app that deletes a "stale" `-wal` on startup
+and loses that data. Capture fails if the
+release does not use WAL, or if nothing was left pending.
+
 ### Real databases
 
 `captured` adds databases from real installs, such as a copy of your own
-library, without copying them anywhere. vanwinkle opens each one read-only
-(as immutable when it has no WAL content, so nothing is written next to it),
-copies it with SQLite's backup API, runs every check on the copy, and fails
-if the source changed. They are private by default: findings show counts,
+library, without copying them anywhere. vanwinkle copies the database and
+any journal into a temporary directory before SQLite opens anything, so
+nothing is ever written next to the source. It recovers the journal there,
+runs every check on that copy, and fails if the source changed. They are private by default: findings show counts,
 table and column names, and where a probe differs, never the values.
 
 ```ts
@@ -104,7 +122,7 @@ change, and fails if history was rewritten under an existing fixture.
 vanwinkle releases discover  # find releases in git history (config.discover)
 vanwinkle releases build     # build them all, to check they bundle
 vanwinkle fixtures capture   # one frozen fixture per schema version, written by that release
-vanwinkle fixtures verify    # hashes intact, no schema version missing a fixture
+vanwinkle fixtures verify    # hashes intact, no fixture missing
 vanwinkle check              # every check; --checks crash,retreat for a subset
 ```
 

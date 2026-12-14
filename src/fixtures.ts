@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { loadConfig, releaseModule, type LoadedConfig, type Release } from "./config.ts";
 import { Scratch, sha256File } from "./files.ts";
 import { runChild } from "./runtime/node.ts";
+import { compareStates, readState } from "./sqlite/inspect.ts";
 
 export interface FixtureEntry {
   readonly id: string;
@@ -13,6 +14,13 @@ export interface FixtureEntry {
   readonly file: string;
   readonly sha256: string;
   readonly kind: "seeded";
+  /**
+   * `wal-pending`: the release was killed before it closed the database, so
+   * committed data is still in `wal` and was never checkpointed into `file`.
+   */
+  readonly variant?: "wal-pending";
+  /** The WAL, installed as `<database>-wal`. Stored under another name so SQLite never pairs it with `file` in place. */
+  readonly wal?: { readonly file: string; readonly sha256: string };
   /** Sidecar files captured with the database (see `Config.sidecars`). */
   readonly sidecars?: readonly { readonly name: string; readonly file: string; readonly sha256: string }[];
   readonly sqliteVersion: string;
@@ -41,6 +49,23 @@ export function fixtureReleases(loaded: LoadedConfig): Release[] {
   const byVersion = new Map<number, Release>();
   for (const release of loaded.config.releases) if (!byVersion.has(release.schemaVersion)) byVersion.set(release.schemaVersion, release);
   return [...byVersion.values()];
+}
+
+interface WantedFixture {
+  readonly id: string;
+  readonly release: Release;
+  readonly variant?: "wal-pending";
+}
+
+/** Every fixture the config asks for: one per schema version, plus `wal-pending` ones for the newest. */
+function wantedFixtures(loaded: LoadedConfig): WantedFixture[] {
+  const releases = fixtureReleases(loaded);
+  const walPending = Math.max(0, loaded.config.fixtures?.walPending ?? 0);
+  return [
+    ...releases.map((release) => ({ id: `schema-${release.schemaVersion}`, release })),
+    ...releases.slice(Math.max(0, releases.length - walPending))
+      .map((release) => ({ id: `schema-${release.schemaVersion}-wal-pending`, release, variant: "wal-pending" as const })),
+  ];
 }
 
 export function readManifest(directory: string, subject: string): FixtureManifest {
@@ -77,18 +102,23 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
   const fixtures = [...manifest.fixtures];
   const scratch = new Scratch();
   try {
-    for (const release of fixtureReleases(loaded)) {
-      const id = `schema-${release.schemaVersion}`;
+    for (const { id, release, variant } of wantedFixtures(loaded)) {
       if (fixtures.some((fixture) => fixture.id === id)) continue;
       const file = `${id}.sqlite`;
       if (existsSync(join(directory, file))) throw new Error(`${file} exists but is not in the manifest; refusing to overwrite it`);
       const work = scratch.directory("capture");
       const dbPath = join(work, loaded.database);
-      const { result } = await runChild({ configPath: loaded.path, releaseId: release.id, modulePath: await releaseModule(loaded, release), dbPath, workDir: work, op: "seed" });
+      const abandon = variant === "wal-pending";
+      const { result } = await runChild({ configPath: loaded.path, releaseId: release.id, modulePath: await releaseModule(loaded, release), dbPath, workDir: work, op: "seed", abandon });
       if (result.status !== "ok") {
         throw new Error(`Capturing ${id} with ${release.id} failed: ${"message" in result ? result.message : result.status}`);
       }
-      checkpoint(dbPath);
+      if (abandon) {
+        const problem = walPendingProblem(scratch, dbPath);
+        if (problem) throw new Error(`Capturing ${id} with ${release.id}: ${problem}`);
+      } else {
+        checkpoint(dbPath);
+      }
       const sidecars = [];
       for (const name of loaded.config.sidecars ?? []) {
         if (!existsSync(join(work, name))) continue;
@@ -97,10 +127,19 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
         freeze(join(work, name), join(directory, sidecarFile));
         sidecars.push({ name, file: sidecarFile, sha256: sha256File(join(directory, sidecarFile)) });
       }
+      let wal: FixtureEntry["wal"];
+      if (abandon) {
+        const walFile = `${id}.wal`;
+        if (existsSync(join(directory, walFile))) throw new Error(`${walFile} exists but is not in the manifest; refusing to overwrite it`);
+        freeze(`${dbPath}-wal`, join(directory, walFile));
+        wal = { file: walFile, sha256: sha256File(join(directory, walFile)) };
+      }
       freeze(dbPath, join(directory, file));
       fixtures.push({
         id, release: release.id, schemaVersion: release.schemaVersion, file,
         sha256: sha256File(join(directory, file)), kind: "seeded",
+        ...(variant ? { variant } : {}),
+        ...(wal ? { wal } : {}),
         ...(sidecars.length ? { sidecars } : {}),
         sqliteVersion: process.versions.sqlite ?? "unknown", createdAt: new Date().toISOString(),
       });
@@ -108,7 +147,7 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
   } finally {
     scratch.dispose();
   }
-  fixtures.sort((a, b) => a.schemaVersion - b.schemaVersion);
+  fixtures.sort((a, b) => a.schemaVersion - b.schemaVersion || (a.variant ? 1 : 0) - (b.variant ? 1 : 0));
   const next: FixtureManifest = { subject: loaded.config.subject, fixtures };
   if (JSON.stringify(next.fixtures) !== JSON.stringify(manifest.fixtures)) {
     const temporary = join(directory, `manifest.json.partial-${process.pid}`);
@@ -135,6 +174,7 @@ function freeze(source: string, destination: string): void {
 /** Puts a fixture's database and sidecars into an empty directory. */
 export function installFixture(fixturesDir: string, fixture: FixtureEntry, directory: string, database: string): void {
   copyFileSync(join(fixturesDir, fixture.file), join(directory, database));
+  if (fixture.wal) copyFileSync(join(fixturesDir, fixture.wal.file), join(directory, `${database}-wal`));
   for (const sidecar of fixture.sidecars ?? []) copyFileSync(join(fixturesDir, sidecar.file), join(directory, sidecar.name));
 }
 
@@ -143,6 +183,27 @@ function checkpoint(dbPath: string): void {
   if (!existsSync(`${dbPath}-wal`)) return;
   const db = new DatabaseSync(dbPath);
   try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } finally { db.close(); }
+}
+
+/**
+ * Why an abandoned database is no use as a `wal-pending` fixture: no WAL, or
+ * nothing in it that the main file lacks. Both reads happen on copies.
+ */
+function walPendingProblem(scratch: Scratch, dbPath: string): string | undefined {
+  const wal = `${dbPath}-wal`;
+  if (!existsSync(wal) || statSync(wal).size === 0) {
+    return "the release left no WAL content behind; wal-pending fixtures need a release that uses journal_mode=WAL";
+  }
+  const read = (withWal: boolean) => {
+    const copy = join(scratch.directory("wal-pending"), "copy.sqlite");
+    copyFileSync(dbPath, copy);
+    if (withWal) copyFileSync(wal, `${copy}-wal`);
+    return readState(copy, { readOnly: false });
+  };
+  if (!compareStates(read(false), read(true), {}).length) {
+    return "everything the seed wrote was already checkpointed into the main file, so nothing is pending in the WAL";
+  }
+  return undefined;
 }
 
 /** Problems with the fixture set: tampered files, and schema versions without a fixture. */
@@ -155,15 +216,20 @@ export async function verifyFixtures(options: FixtureOptions): Promise<string[]>
     const path = join(directory, fixture.file);
     if (!existsSync(path)) problems.push(`${fixture.id}: ${fixture.file} is missing`);
     else if (sha256File(path) !== fixture.sha256) problems.push(`${fixture.id}: hash does not match the manifest (fixtures are frozen)`);
+    if (fixture.wal) {
+      const walPath = join(directory, fixture.wal.file);
+      if (!existsSync(walPath)) problems.push(`${fixture.id}: ${fixture.wal.file} is missing`);
+      else if (sha256File(walPath) !== fixture.wal.sha256) problems.push(`${fixture.id}: its WAL does not match the manifest (fixtures are frozen)`);
+    }
     for (const sidecar of fixture.sidecars ?? []) {
       const sidecarPath = join(directory, sidecar.file);
       if (!existsSync(sidecarPath)) problems.push(`${fixture.id}: sidecar ${sidecar.file} is missing`);
       else if (sha256File(sidecarPath) !== sidecar.sha256) problems.push(`${fixture.id}: sidecar ${sidecar.name} does not match the manifest (fixtures are frozen)`);
     }
   }
-  for (const release of fixtureReleases(loaded)) {
-    if (!manifest.fixtures.some((fixture) => fixture.schemaVersion === release.schemaVersion)) {
-      problems.push(`schema version ${release.schemaVersion} (${release.id}) has no fixture; run vanwinkle fixtures capture`);
+  for (const { id, release, variant } of wantedFixtures(loaded)) {
+    if (!manifest.fixtures.some((fixture) => fixture.id === id)) {
+      problems.push(`schema version ${release.schemaVersion} (${release.id}) has no ${variant ? `${variant} ` : ""}fixture; run vanwinkle fixtures capture`);
     }
   }
   return problems;

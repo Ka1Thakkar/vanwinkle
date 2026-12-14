@@ -11,6 +11,8 @@ export interface ChildJob {
   readonly op: "open" | "seed";
   readonly probe?: boolean;
   readonly crash?: CrashMode;
+  /** After seeding, die by SIGKILL without closing, leaving the journal as a killed app would. */
+  readonly abandon?: boolean;
 }
 
 export type ChildResult =

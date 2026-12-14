@@ -78,7 +78,16 @@ export interface Config {
   readonly runtime: Runtime;
   /** How releases refuse a newer database. */
   readonly refusal?: RegExp;
-  readonly fixtures?: { readonly dir: string };
+  readonly fixtures?: {
+    readonly dir: string;
+    /**
+     * Also capture a `wal-pending` fixture for this many of the newest
+     * schema versions: the release seeds the database and is killed before
+     * it closes, so committed data still sits in the WAL, as on a phone
+     * where the app was swiped away. Needs a release that uses WAL.
+     */
+    readonly walPending?: number;
+  };
   /** Databases captured from real installs, checked like fixtures. */
   readonly captured?: readonly CapturedFixture[];
   readonly schema?: {

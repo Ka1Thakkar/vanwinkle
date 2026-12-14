@@ -49,6 +49,10 @@ try {
   if (job.op === "seed") {
     if (!runtime.seed) throw new Error("runtime.seed is required to capture seeded fixtures");
     await runtime.seed(handle, release, module);
+    if (job.abandon) {
+      result({ status: "ok" });
+      process.kill(process.pid, "SIGKILL");
+    }
   }
   stage = "runtime.probe";
   const probe = job.probe && runtime.probe ? await runtime.probe(handle, release, module) : undefined;
