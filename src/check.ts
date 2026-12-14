@@ -61,8 +61,10 @@ export interface CheckReport {
   readonly subject: string;
   readonly target: string;
   readonly fixtures: readonly string[];
+  /** The checks that ran. */
+  readonly checks: readonly CheckName[];
   readonly findings: readonly ReportedFinding[];
-  readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number };
+  readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number; durationMs: number };
   /** With `keep`: where the databases were kept, or null when they were private and deleted. */
   readonly kept?: string | null;
 }
@@ -91,6 +93,7 @@ interface Context {
 }
 
 export async function check(options: CheckOptions): Promise<CheckReport> {
+  const started = performance.now();
   const loaded = await loadConfig(options.configPath);
   const directory = fixturesDirectory(loaded, options.fixturesDir);
   const context: Context = {
@@ -143,8 +146,9 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     subject: loaded.config.subject,
     target: loaded.target.id,
     fixtures: subjects.map((subject) => subject.id),
-    findings: context.findings.map((finding) => ({ ...finding, id: findingId(finding) })),
-    stats: context.stats,
+    checks: CHECKS.filter((name) => context.enabled.has(name)),
+    findings: context.findings.map((finding) => ({ id: findingId(finding), ...finding })),
+    stats: { ...context.stats, durationMs: Math.round(performance.now() - started) },
     ...(options.keep ? { kept: keep ?? null } : {}),
   };
 }

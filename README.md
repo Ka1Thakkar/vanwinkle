@@ -129,6 +129,7 @@ vanwinkle releases build     # build them all, to check they bundle
 vanwinkle fixtures capture   # one frozen fixture per schema version, written by that release
 vanwinkle fixtures verify    # hashes intact, no fixture missing
 vanwinkle check              # every check; --checks crash,retreat for a subset
+                             # --format json (versioned, with a summary) or junit for CI
 vanwinkle explain <id>       # re-run one failure (ids follow "repro:") and keep its databases
 ```
 

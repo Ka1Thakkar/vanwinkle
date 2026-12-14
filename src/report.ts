@@ -1,4 +1,4 @@
-import type { CheckReport, ReportedFinding } from "./check.ts";
+import type { CheckName, CheckReport, ReportedFinding } from "./check.ts";
 
 interface Group {
   readonly finding: ReportedFinding;
@@ -44,4 +44,91 @@ export function formatReport(report: CheckReport, options: { readonly color?: bo
   lines.push(groups.length ? "" : paint(32, "✓ every check passed"));
   lines.push(`${fails} failures, ${warns} warnings`);
   return lines.join("\n");
+}
+
+/** The machine-readable report: the check report plus a format version and a summary. */
+export function jsonReport(report: CheckReport, options: { readonly strict?: boolean } = {}) {
+  const failures = report.findings.filter((f) => f.severity === "fail").length;
+  const warnings = report.findings.length - failures;
+  return {
+    formatVersion: 1,
+    passed: failures === 0 && !(options.strict && warnings > 0),
+    summary: { failures, warnings },
+    ...report,
+  };
+}
+
+/** Checks that run once per fixture; the others report on the target or on releases. */
+const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash"];
+const WHOLE_RUN: Partial<Record<CheckName, string>> = { retreat: "target", "same-version": "all releases" };
+
+/**
+ * JUnit XML: one suite per check, one case per fixture (or per target for
+ * checks on the target), so passes are visible too. Failures carry every
+ * message for that case with its crash points and repro command; warnings
+ * go to system-out (failures with `strict`).
+ */
+interface TestCase {
+  readonly suite: string;
+  readonly name: string;
+  readonly findings: ReportedFinding[];
+}
+
+export function formatJUnit(report: CheckReport, options: { readonly strict?: boolean } = {}): string {
+  const cases = new Map<string, TestCase>();
+  const add = (suite: string, name: string) => {
+    const key = `${suite}\u0000${name}`;
+    if (!cases.has(key)) cases.set(key, { suite, name, findings: [] });
+    return cases.get(key)!;
+  };
+  for (const name of report.checks) {
+    if (PER_FIXTURE.includes(name)) for (const fixture of report.fixtures) add(name, fixture);
+    else if (WHOLE_RUN[name]) add(name, WHOLE_RUN[name]!);
+  }
+  for (const finding of report.findings) add(finding.check, finding.fixture).findings.push(finding);
+
+  const suites = new Map<string, TestCase[]>();
+  for (const testCase of cases.values()) suites.set(testCase.suite, [...(suites.get(testCase.suite) ?? []), testCase]);
+  const failing = (testCase: TestCase) =>
+    testCase.findings.some((f) => f.severity === "fail" || options.strict);
+  const seconds = (report.stats.durationMs / 1000).toFixed(3);
+  const total = cases.size;
+  const failed = [...cases.values()].filter(failing).length;
+  const lines = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<testsuites name="vanwinkle ${xml(report.subject)} → ${xml(report.target)}" tests="${total}" failures="${failed}" time="${seconds}">`,
+  ];
+  for (const [suite, members] of suites) {
+    lines.push(`  <testsuite name="vanwinkle.${xml(suite)}" tests="${members.length}" failures="${members.filter(failing).length}">`);
+    for (const testCase of members) {
+      const open = `    <testcase classname="vanwinkle.${xml(suite)}" name="${xml(testCase.name)}"`;
+      if (!testCase.findings.length) {
+        lines.push(`${open} />`);
+        continue;
+      }
+      lines.push(`${open}>`);
+      const describe = (severity: "fail" | "warn") => groupFindings(testCase.findings.filter((f) => f.severity === severity)).map(({ finding, points }) =>
+        [finding.message, ...(points.length ? [`at ${points.length} crash point${points.length === 1 ? "" : "s"}: ${points.join("; ")}`] : []),
+          ...(finding.check !== "fixtures" ? [`repro: vanwinkle explain ${finding.id}`] : [])].join("\n"));
+      const fails = describe("fail");
+      const warns = describe("warn");
+      const asFailures = options.strict ? [...fails, ...warns] : fails;
+      if (asFailures.length) {
+        const first = asFailures[0]!.split("\n")[0]!;
+        lines.push(`      <failure message="${xml(first)}" type="${fails.length ? "fail" : "warn"}">${xml(asFailures.join("\n\n"))}</failure>`);
+      }
+      if (!options.strict && warns.length) lines.push(`      <system-out>${xml(warns.map((w) => `warning: ${w}`).join("\n\n"))}</system-out>`);
+      lines.push("    </testcase>");
+    }
+    lines.push("  </testsuite>");
+  }
+  lines.push("</testsuites>");
+  return `${lines.join("\n")}\n`;
+}
+
+function xml(text: string): string {
+  // Characters XML 1.0 cannot hold at all are dropped; the rest are escaped.
+  return text
+    .replace(/[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }

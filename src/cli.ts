@@ -7,12 +7,12 @@ import { check, CHECKS, parseFindingId, type CheckName } from "./check.ts";
 import { captureFixtures, verifyFixtures } from "./fixtures.ts";
 import { importConfig, loadConfig, releaseModule } from "./config.ts";
 import { discoverReleases } from "./releases.ts";
-import { formatReport } from "./report.ts";
+import { formatJUnit, formatReport, jsonReport } from "./report.ts";
 
 const HELP = `vanwinkle: upgrade-path testing for apps that ship a SQLite database
 
 Usage:
-  vanwinkle check [--checks a,b] [--jobs N] [--format tty|json] [--strict]
+  vanwinkle check [--checks a,b] [--jobs N] [--format tty|json|junit] [--strict]
   vanwinkle explain <finding-id> [--keep-private]
                                 re-run one finding and keep its databases
   vanwinkle fixtures capture
@@ -43,6 +43,10 @@ const { values, positionals } = parseArgs({
 });
 
 const configPath = resolve(values.config);
+if (!["tty", "json", "junit"].includes(values.format)) {
+  process.stderr.write(`vanwinkle: unknown format ${values.format}: use tty, json or junit\n`);
+  process.exit(2);
+}
 const common = { configPath, fixturesDir: values.fixtures };
 
 async function main(): Promise<number> {
@@ -86,7 +90,8 @@ async function main(): Promise<number> {
     const unknown = checks?.filter((name) => !(CHECKS as readonly string[]).includes(name)) ?? [];
     if (unknown.length) throw new Error(`Unknown checks: ${unknown.join(", ")}`);
     const report = await check({ ...common, checks, jobs: values.jobs ? Number(values.jobs) : undefined });
-    if (values.format === "json") console.log(JSON.stringify(report, null, 2));
+    if (values.format === "json") console.log(JSON.stringify(jsonReport(report, { strict: values.strict }), null, 2));
+    else if (values.format === "junit") process.stdout.write(formatJUnit(report, { strict: values.strict }));
     else console.log(formatReport(report, { color: process.stdout.isTTY }));
     const failing = report.findings.filter((f) => f.severity === "fail" || values.strict);
     return failing.length ? 1 : 0;
@@ -98,7 +103,7 @@ async function main(): Promise<number> {
     const report = await check({ ...common, only, keep, keepPrivate: values["keep-private"], jobs: values.jobs ? Number(values.jobs) : undefined });
     if (!report.kept) rmSync(keep, { recursive: true, force: true });
     const reproduced = report.findings.filter((finding) => finding.id === sub);
-    if (values.format === "json") console.log(JSON.stringify({ ...report, reproduced: reproduced.length > 0 }, null, 2));
+    if (values.format === "json") console.log(JSON.stringify({ ...jsonReport(report), reproduced: reproduced.length > 0 }, null, 2));
     else {
       console.log(formatReport(report, { color: process.stdout.isTTY, repro: false }));
       console.log(reproduced.length ? `\nReproduced ${sub}.` : `\nDid not reproduce ${sub}; the other findings above came from the same run.`);
