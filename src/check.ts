@@ -27,12 +27,44 @@ export interface Finding {
   readonly point?: { readonly index: number; readonly label: string };
 }
 
+/** A finding with its id, for `vanwinkle explain <id>`. */
+export interface ReportedFinding extends Finding {
+  /** `check/fixture`, plus `/point` for a crash point. */
+  readonly id: string;
+}
+
+export function findingId(finding: Finding): string {
+  return [finding.check, finding.fixture, ...(finding.point ? [finding.point.index] : [])].join("/");
+}
+
+/** What `explain` narrows a run to. */
+export interface FindingTarget {
+  readonly check: CheckName;
+  readonly fixture: string;
+  readonly point?: number;
+}
+
+export function parseFindingId(id: string): FindingTarget {
+  const parts = id.split("/");
+  const check = parts[0] as CheckName;
+  if (!(CHECKS as readonly string[]).includes(check)) {
+    throw new Error(`${id} is not a finding id from a check (expected check/fixture or crash/fixture/point)`);
+  }
+  const last = parts.at(-1)!;
+  const point = check === "crash" && parts.length > 2 && /^\d+$/.test(last) ? Number(last) : undefined;
+  const fixture = parts.slice(1, point === undefined ? undefined : -1).join("/");
+  if (!fixture) throw new Error(`${id} names no fixture`);
+  return { check, fixture, point };
+}
+
 export interface CheckReport {
   readonly subject: string;
   readonly target: string;
   readonly fixtures: readonly string[];
-  readonly findings: readonly Finding[];
+  readonly findings: readonly ReportedFinding[];
   readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number };
+  /** With `keep`: where the databases were kept, or null when they were private and deleted. */
+  readonly kept?: string | null;
 }
 
 export interface CheckOptions {
@@ -40,14 +72,21 @@ export interface CheckOptions {
   readonly fixturesDir?: string;
   readonly checks?: readonly CheckName[];
   readonly jobs?: number;
+  /** Run only this fixture (and crash point), as `explain` does. */
+  readonly only?: FindingTarget;
+  /** Leave every working database in this directory instead of deleting them. */
+  readonly keep?: string;
+  /** With `keep`, also keep copies of private databases. Default false: they are deleted. */
+  readonly keepPrivate?: boolean;
 }
 
 interface Context {
   readonly loaded: LoadedConfig;
-  readonly scratch: Scratch;
+  scratch: Scratch;
   readonly findings: Finding[];
   readonly enabled: ReadonlySet<CheckName>;
   readonly jobs: number;
+  readonly only?: FindingTarget;
   readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number };
 }
 
@@ -58,8 +97,9 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     loaded,
     scratch: new Scratch(),
     findings: [],
-    enabled: new Set(options.checks ?? CHECKS),
+    enabled: new Set(options.only ? [options.only.check] : options.checks ?? CHECKS),
     jobs: options.jobs ?? Math.max(2, availableParallelism() - 1),
+    only: options.only,
     stats: { crashPoints: 0, distinctCrashStates: 0, releaseRuns: 0 },
   };
   for (const problem of await verifyFixtures({ configPath: loaded.path, fixturesDir: directory })) {
@@ -72,7 +112,13 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   for (const subject of captured) {
     for (const problem of subject.problems) context.findings.push({ check: "fixtures", severity: "fail", fixture: subject.id, message: problem });
   }
-  const subjects = [...fixtures, ...captured.filter((subject) => subject.problems.length === 0)];
+  const usable = [...fixtures, ...captured.filter((subject) => subject.problems.length === 0)];
+  // Narrowed to one fixture when it is one; findings on the target alone need them all.
+  const named = usable.filter((subject) => subject.id === options.only?.fixture);
+  const subjects = named.length ? named : usable;
+  // Private data is only ever kept on request.
+  const keep = options.keep && (options.keepPrivate || !subjects.some((subject) => subject.private)) ? options.keep : undefined;
+  if (keep) context.scratch = new Scratch(keep);
   try {
     const upgraded: { fixture: UpgradeSubject; golden: string }[] = [];
     for (const fixture of subjects) {
@@ -97,8 +143,9 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     subject: loaded.config.subject,
     target: loaded.target.id,
     fixtures: subjects.map((subject) => subject.id),
-    findings: context.findings,
+    findings: context.findings.map((finding) => ({ ...finding, id: findingId(finding) })),
     stats: context.stats,
+    ...(options.keep ? { kept: keep ?? null } : {}),
   };
 }
 
@@ -365,7 +412,8 @@ async function checkCrashes(
 
   const record = await open(context, target, context.scratch.copy(base, "record"), { crash: { mode: "record" } });
   if (record.result.status !== "ok" || !record.result.events) return add("fail", `recording the upgrade failed: ${why(record)}`);
-  const points = selectCrashPoints(record.result.events, loaded.config.crash?.sampleInTransaction ?? 3);
+  const points = selectCrashPoints(record.result.events, loaded.config.crash?.sampleInTransaction ?? 3)
+    .filter((point) => context.only?.point === undefined || point.index === context.only.point);
   context.stats.crashPoints += points.length;
 
   // What the old release sees when it opens its own fixture normally.

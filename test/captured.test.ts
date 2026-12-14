@@ -54,6 +54,24 @@ describe("captured fixtures", () => {
     assert.deepEqual(readdirSync(root).filter((name) => name.startsWith("real.sqlite")), ["real.sqlite"], "no -wal or -shm created next to the source");
   });
 
+  it("are never kept for explain unless asked", async () => {
+    const configPath = writeConfig("keep", "{}", `[{ id: "real", path: "./real.sqlite", release: "r2" }]`);
+    await captureFixtures({ configPath });
+    const only = { check: "upgrade" as const, fixture: "real" };
+    const keep = mkdtempSync(join(tmpdir(), "vanwinkle-keep-"));
+    try {
+      const report = await check({ configPath, only, keep });
+      assert.equal(report.kept, null);
+      const { readdirSync } = await import("node:fs");
+      assert.deepEqual(readdirSync(keep), []);
+      const asked = await check({ configPath, only, keep, keepPrivate: true });
+      assert.equal(asked.kept, keep);
+      assert.ok(readdirSync(keep).length > 0);
+    } finally {
+      rmSync(keep, { recursive: true, force: true });
+    }
+  });
+
   it("keep private values out of findings", async () => {
     // A probe that reads the column migration 3 loses.
     const probe = `runtime: { ...base.runtime, probe: (h) => h.db.prepare("SELECT id, body, pinned FROM notes ORDER BY id").all() },`;

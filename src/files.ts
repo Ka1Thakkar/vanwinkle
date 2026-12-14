@@ -8,8 +8,15 @@ import { readState, type DatabaseState } from "./sqlite/inspect.ts";
 export class Scratch {
   readonly #directories: string[] = [];
 
+  /** With `keep`, directories go inside it and `dispose` leaves them for inspection. */
+  readonly keep?: string;
+
+  constructor(keep?: string) {
+    this.keep = keep;
+  }
+
   directory(label = "work"): string {
-    const directory = mkdtempSync(join(tmpdir(), `vanwinkle-${label}-`));
+    const directory = mkdtempSync(join(this.keep ?? tmpdir(), `${this.keep ? "" : "vanwinkle-"}${label}-`));
     this.#directories.push(directory);
     return directory;
   }
@@ -22,6 +29,7 @@ export class Scratch {
   }
 
   dispose(): void {
+    if (this.keep) return;
     for (const directory of this.#directories.splice(0)) rmSync(directory, { recursive: true, force: true });
   }
 }

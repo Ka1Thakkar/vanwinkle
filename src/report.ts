@@ -1,12 +1,12 @@
-import type { CheckReport, Finding } from "./check.ts";
+import type { CheckReport, ReportedFinding } from "./check.ts";
 
 interface Group {
-  readonly finding: Finding;
+  readonly finding: ReportedFinding;
   readonly points: string[];
 }
 
 /** Crash checks repeat one problem at many points; show each problem once with where it happens. */
-export function groupFindings(findings: readonly Finding[]): Group[] {
+export function groupFindings(findings: readonly ReportedFinding[]): Group[] {
   const groups = new Map<string, Group>();
   for (const finding of findings) {
     const key = [finding.severity, finding.check, finding.fixture, finding.message].join("\u0000");
@@ -20,7 +20,7 @@ export function groupFindings(findings: readonly Finding[]): Group[] {
     Number(a.finding.severity === "warn") - Number(b.finding.severity === "warn") || a.finding.check.localeCompare(b.finding.check));
 }
 
-export function formatReport(report: CheckReport, options: { readonly color?: boolean } = {}): string {
+export function formatReport(report: CheckReport, options: { readonly color?: boolean; readonly repro?: boolean } = {}): string {
   const paint = (code: number, text: string) => (options.color ? `\u001b[${code}m${text}\u001b[0m` : text);
   const lines = [
     `vanwinkle check · ${report.subject} · target ${report.target} · ${report.fixtures.length} fixtures (${report.fixtures.join(", ")})`,
@@ -37,6 +37,7 @@ export function formatReport(report: CheckReport, options: { readonly color?: bo
       const shown = points.slice(0, 3).join("; ");
       lines.push(`        at ${points.length} crash point${points.length === 1 ? "" : "s"}: ${shown}${points.length > 3 ? "; ..." : ""}`);
     }
+    if (finding.severity === "fail" && finding.check !== "fixtures" && options.repro !== false) lines.push(`        repro: vanwinkle explain ${finding.id}`);
   }
   const fails = report.findings.filter((f) => f.severity === "fail").length;
   const warns = report.findings.length - fails;

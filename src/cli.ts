@@ -1,7 +1,9 @@
 #!/usr/bin/env -S node --no-warnings
-import { dirname, resolve } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { check, CHECKS, type CheckName } from "./check.ts";
+import { check, CHECKS, parseFindingId, type CheckName } from "./check.ts";
 import { captureFixtures, verifyFixtures } from "./fixtures.ts";
 import { importConfig, loadConfig, releaseModule } from "./config.ts";
 import { discoverReleases } from "./releases.ts";
@@ -11,6 +13,8 @@ const HELP = `vanwinkle: upgrade-path testing for apps that ship a SQLite databa
 
 Usage:
   vanwinkle check [--checks a,b] [--jobs N] [--format tty|json] [--strict]
+  vanwinkle explain <finding-id> [--keep-private]
+                                re-run one finding and keep its databases
   vanwinkle fixtures capture
   vanwinkle fixtures verify
   vanwinkle releases discover   find releases in git history (config.discover)
@@ -21,6 +25,7 @@ Options:
   --fixtures <dir>   fixtures directory (overrides fixtures.dir in the config)
   --checks <list>    subset of: ${CHECKS.join(", ")}
   --strict           warnings fail the run too
+  --keep-private     explain: keep copies of private databases too (deleted by default)
 `;
 
 const { values, positionals } = parseArgs({
@@ -32,6 +37,7 @@ const { values, positionals } = parseArgs({
     jobs: { type: "string" },
     format: { type: "string", default: "tty" },
     strict: { type: "boolean", default: false },
+    "keep-private": { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
   },
 });
@@ -84,6 +90,23 @@ async function main(): Promise<number> {
     else console.log(formatReport(report, { color: process.stdout.isTTY }));
     const failing = report.findings.filter((f) => f.severity === "fail" || values.strict);
     return failing.length ? 1 : 0;
+  }
+  if (command === "explain") {
+    if (!sub) throw new Error("explain needs a finding id, as printed after repro: in a check report");
+    const only = parseFindingId(sub);
+    const keep = mkdtempSync(join(tmpdir(), "vanwinkle-explain-"));
+    const report = await check({ ...common, only, keep, keepPrivate: values["keep-private"], jobs: values.jobs ? Number(values.jobs) : undefined });
+    if (!report.kept) rmSync(keep, { recursive: true, force: true });
+    const reproduced = report.findings.filter((finding) => finding.id === sub);
+    if (values.format === "json") console.log(JSON.stringify({ ...report, reproduced: reproduced.length > 0 }, null, 2));
+    else {
+      console.log(formatReport(report, { color: process.stdout.isTTY, repro: false }));
+      console.log(reproduced.length ? `\nReproduced ${sub}.` : `\nDid not reproduce ${sub}; the other findings above came from the same run.`);
+      console.log(report.kept
+        ? `Databases kept in ${report.kept} (one directory per step; delete it when done).`
+        : "Databases not kept: the subject is private. Pass --keep-private to keep copies (they hold its data).");
+    }
+    return reproduced.length ? 1 : 0;
   }
   process.stderr.write(`Unknown command: ${positionals.join(" ")}\n\n${HELP}`);
   return 2;
