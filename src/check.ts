@@ -398,6 +398,23 @@ export function selectCrashPoints(events: readonly CrashEvent[], sample: number)
   return events.filter((event) => chosen.has(event.index));
 }
 
+/** Evenly spaced picks, first and last included. */
+function spread<T>(items: readonly T[], count: number): T[] {
+  if (count >= items.length) return [...items];
+  if (count <= 0) return [];
+  if (count === 1) return [items[Math.floor((items.length - 1) / 2)]!];
+  return Array.from({ length: count }, (_, i) => items[Math.round((i * (items.length - 1)) / (count - 1))]!);
+}
+
+/** At most `max` points: file operations and closes first, then SQL points spread evenly. */
+export function limitCrashPoints(points: readonly CrashEvent[], max: number): CrashEvent[] {
+  if (points.length <= max) return [...points];
+  const files = points.filter((point) => point.kind === "fs" || point.kind === "close");
+  const sql = points.filter((point) => point.kind !== "fs" && point.kind !== "close");
+  const kept = [...spread(files, max), ...spread(sql, Math.max(0, max - files.length))];
+  return kept.sort((a, b) => a.index - b.index);
+}
+
 async function checkCrashes(
   context: Context,
   fixture: UpgradeSubject,
@@ -416,8 +433,15 @@ async function checkCrashes(
 
   const record = await open(context, target, context.scratch.copy(base, "record"), { crash: { mode: "record" } });
   if (record.result.status !== "ok" || !record.result.events) return add("fail", `recording the upgrade failed: ${why(record)}`);
-  const points = selectCrashPoints(record.result.events, loaded.config.crash?.sampleInTransaction ?? 3)
-    .filter((point) => context.only?.point === undefined || point.index === context.only.point);
+  const selected = selectCrashPoints(record.result.events, loaded.config.crash?.sampleInTransaction ?? 3);
+  const max = loaded.config.crash?.maxPoints;
+  // explain names its point, so the limit never hides it.
+  const points = context.only?.point !== undefined
+    ? selected.filter((point) => point.index === context.only!.point)
+    : max !== undefined ? limitCrashPoints(selected, max) : selected;
+  if (points.length < selected.length && context.only?.point === undefined) {
+    add("warn", `crash coverage reduced by crash.maxPoints: tested ${points.length} of ${selected.length} crash points`);
+  }
   context.stats.crashPoints += points.length;
 
   // What the old release sees when it opens its own fixture normally.

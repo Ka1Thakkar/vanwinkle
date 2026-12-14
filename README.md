@@ -28,6 +28,11 @@ inside each transaction. vanwinkle records one upgrade run, then reruns it
 once per point in a fresh process that kills itself (SIGKILL) at that point.
 This tests process crashes, not power loss.
 
+An app that migrates in autocommit mode makes every statement a crash point,
+which can mean thousands of runs. `crash: { maxPoints: 40 }` caps the points
+per fixture: file operations and closes are kept first, the rest are spread
+evenly, and a warning says how many were tested.
+
 Files the app leaves next to the database after a crash and recovery are a
 warning (`--strict` makes warnings fail). If crashing at the same point a
 second time leaves more of them, it is a failure: on a real device they

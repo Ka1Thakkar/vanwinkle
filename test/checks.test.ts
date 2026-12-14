@@ -75,6 +75,17 @@ describe("checks against the synthetic notes app", { concurrency: true }, () => 
     assert.ok(!findings.some((f) => /drifted|not reached/.test(f.message)), describeAll(findings));
   });
 
+  it("crash.maxPoints caps crash points, says so, and still catches an autocommit runner", async () => {
+    const findings = await run("autocommitlimited", ["crash"]);
+    const reduced = findings.filter((f) => f.severity === "warn" && /coverage reduced by crash.maxPoints: tested 4 of \d+/.test(f.message));
+    assert.ok(reduced.length > 0, describeAll(findings));
+    assert.ok(failures(findings, "crash").length > 0, describeAll(findings));
+    for (const fixture of ["schema-1", "schema-2"]) {
+      const points = new Set(findings.filter((f) => f.fixture === fixture && f.point).map((f) => f.point!.index));
+      assert.ok(points.size <= 4, `${fixture}: ${[...points].join(",")}`);
+    }
+  });
+
   it("crash only warns about leftover files that do not grow", async () => {
     const findings = await run("backuponce", ["crash"]);
     assert.deepEqual(failures(findings), [], describeAll(findings));

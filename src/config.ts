@@ -125,6 +125,14 @@ export interface Config {
   readonly crash?: {
     /** In-transaction crash points sampled per transaction (they should all roll back). Default 3. */
     readonly sampleInTransaction?: number;
+    /**
+     * At most this many crash points per fixture. Off by default. When a
+     * run has more, file operations and closes are kept first and the rest
+     * are spread evenly, and a warning reports the reduced coverage. Meant
+     * for apps that migrate in autocommit mode, where every statement is a
+     * point.
+     */
+    readonly maxPoints?: number;
   };
 }
 
