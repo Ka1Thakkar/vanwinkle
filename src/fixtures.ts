@@ -132,7 +132,7 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
       if (synthetic) {
         if (!existsSync(dbPath)) throw new Error(`Capturing ${id}: ${release.id} did not create ${loaded.database} when opened`);
         const options = loaded.config.fixtures?.synthesize;
-        synthesized = synthesizeRows(dbPath, typeof options === "object" ? options.rows : undefined);
+        synthesized = synthesizeRows(dbPath, typeof options === "object" ? options : {});
         checkpoint(dbPath);
       }
       const sidecars = [];

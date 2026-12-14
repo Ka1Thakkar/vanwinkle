@@ -13,6 +13,34 @@ after(() => { for (const directory of scratch) rmSync(directory, { recursive: tr
 const fresh = () => { const d = mkdtempSync(join(tmpdir(), "vanwinkle-synth-")); scratch.push(d); return d; };
 
 describe("synthesized rows", () => {
+  it("follow enums, formats and 'exactly one of' rules in CHECKs and insert triggers", () => {
+    const path = join(fresh(), "h.sqlite");
+    const db = new DatabaseSync(path);
+    db.exec(`
+      CREATE TABLE items (id TEXT PRIMARY KEY CHECK (length(id) = 36), status TEXT NOT NULL CHECK (status IN ('open', 'done')),
+        day TEXT NOT NULL, url TEXT NOT NULL CHECK (url LIKE 'https://%'), singleton INTEGER NOT NULL DEFAULT 1 CHECK (singleton = 1)) STRICT;
+      CREATE TRIGGER items_day BEFORE INSERT ON items WHEN NEW.day NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+        BEGIN SELECT RAISE(ABORT, 'day is invalid'); END;
+      CREATE TABLE links (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT NOT NULL REFERENCES items(id), b TEXT NOT NULL REFERENCES items(id),
+        note TEXT, label TEXT, CHECK (a != b), CHECK ((note IS NOT NULL) != (label IS NOT NULL)));
+      CREATE TABLE log (id INTEGER PRIMARY KEY AUTOINCREMENT, link_id INTEGER NOT NULL REFERENCES links(id));
+      CREATE TRIGGER links_log AFTER INSERT ON links BEGIN INSERT INTO log (link_id) VALUES (NEW.id); END;
+    `);
+    db.close();
+    const result = synthesizeRows(path);
+    assert.deepEqual(result.skipped, {});
+    assert.equal(result.rows.items, 7);
+    assert.equal(result.rows.links, 7);
+    const check = new DatabaseSync(path);
+    try {
+      // Every links insert also inserted into log through the trigger: AUTOINCREMENT still has room.
+      assert.equal((check.prepare("SELECT count(*) AS n FROM log").get() as { n: number }).n >= 7, true);
+      assert.deepEqual(check.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally {
+      check.close();
+    }
+  });
+
   it("fill every table the schema allows, valid for every constraint", () => {
     const path = join(fresh(), "s.sqlite");
     const db = new DatabaseSync(path);
@@ -29,7 +57,7 @@ describe("synthesized rows", () => {
     `);
     db.close();
 
-    const result = synthesizeRows(path);
+    const result = synthesizeRows(path, { wideIntegers: true });
     assert.deepEqual(result.rows, { authors: 7, books: 7, tags: 7 });
     assert.deepEqual(Object.keys(result.skipped), ["impossible"]);
     assert.match(result.skipped.impossible!, /CHECK constraint failed/);
@@ -41,7 +69,9 @@ describe("synthesized rows", () => {
       const statement = check.prepare("SELECT id FROM books");
       statement.setReadBigInts(true);
       const ids = statement.all().map((row) => (row as { id: bigint }).id);
-      for (const awkward of [-1n, 0n, 9007199254740993n, 9223372036854775807n]) assert.ok(ids.includes(awkward), `${awkward} missing from ${ids.join(", ")}`);
+      for (const awkward of [-1n, 0n, 9007199254740993n]) assert.ok(ids.includes(awkward), `${awkward} missing from ${ids.join(", ")}`);
+      // The extreme rowid would leave AUTOINCREMENT tables unable to insert again.
+      assert.ok(!ids.includes(9223372036854775807n));
     } finally {
       check.close();
     }
