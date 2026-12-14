@@ -2,6 +2,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { GitSource } from "./materialize.ts";
 import type { DiscoverConfig } from "./releases.ts";
+import type { SynthesisOptions } from "./synthesize.ts";
 
 /** A shipped (or candidate) build of the subject. */
 export interface Release {
@@ -95,7 +96,7 @@ export interface Config {
      * values and extra rows are dropped. The app might never
      * write such rows, so treat their findings as leads, not proof.
      */
-    readonly synthesize?: boolean | { readonly rows?: number };
+    readonly synthesize?: boolean | SynthesisOptions;
   };
   /** Databases captured from real installs, checked like fixtures. */
   readonly captured?: readonly CapturedFixture[];

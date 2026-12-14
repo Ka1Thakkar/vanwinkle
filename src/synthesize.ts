@@ -37,21 +37,44 @@ interface Table {
   readonly columns: readonly Column[];
   /** Primary key and unique-index columns: their values must differ between rows. */
   readonly keys: ReadonlySet<string>;
+  /** Values the schema's own CHECKs and insert triggers suggest, per column (see `hintsFor`). */
+  readonly hints: ReadonlyMap<string, readonly SQLInputValue[]>;
   readonly foreignKeys: readonly ForeignKey[];
 }
 
 const LONG_TEXT = "synthesized long text ".repeat(100);
 // Seven values each: rows step through a pool two at a time, which visits every value before repeating.
+// Integers stay within what JavaScript reads without BigInt by default, crossing 32 bits; `wideIntegers`
+// swaps in values past 2^53 and SQLite's extremes.
 const POOLS: Record<"integer" | "text" | "real" | "blob" | "numeric", readonly SQLInputValue[]> = {
-  integer: [1, 0, -1, 9007199254740993n, 9223372036854775807n, -9223372036854775808n, 42],
+  integer: [1, 0, -1, 2147483648, -2147483649, 1000, 42],
   text: ["synthesized", "", "ünïcödé ✓ 🙂 'single' \"double\"", LONG_TEXT, "{}", "[]", "0"],
   real: [1.5, 0, -1.25, 1e308, -0.0001, 3.14159, 2],
   blob: [
     new Uint8Array([0, 1, 2, 255]), new Uint8Array(0), new Uint8Array(256).fill(7), new Uint8Array([123, 125]),
     new Uint8Array([0]), new Uint8Array([255, 254]), new Uint8Array(16).fill(1),
   ],
+  numeric: [1, 0, -1, 1.5, 2147483648, 100, 7],
+};
+const WIDE: Partial<Record<keyof typeof POOLS, readonly SQLInputValue[]>> = {
+  integer: [1, 0, -1, 9007199254740993n, 9223372036854775807n, -9223372036854775808n, 42],
   numeric: [1, 0, -1, 1.5, 9007199254740993n, 100, 7],
 };
+
+export interface SynthesisOptions {
+  /** Rows per table. Default 7: every pool value lands in every column once. Above 7, key columns repeat. */
+  readonly rows?: number;
+  /** Integers past 2^53 and up to SQLite's limits, which JavaScript code cannot read as numbers. */
+  readonly wideIntegers?: boolean;
+}
+
+/**
+ * For INTEGER PRIMARY KEY (the rowid): past 2^53 but not the extremes. A
+ * rowid of 2^63-1 leaves an AUTOINCREMENT table unable to insert ever again
+ * (SQLITE_FULL), a state no real app reaches.
+ */
+const ROWIDS: readonly SQLInputValue[] = [1, 0, -1, 2147483648, 1000, -2147483649, 42];
+const WIDE_ROWIDS: readonly SQLInputValue[] = [1, 0, -1, 9007199254740993n, 1000, -9007199254740993n, 42];
 
 /** SQLite's column affinity rules (https://sqlite.org/datatype3.html#determination_of_column_affinity). */
 function affinity(type: string): keyof typeof POOLS {
@@ -79,7 +102,13 @@ function tables(db: DatabaseSync): Table[] {
       const foreignKeys = (db.prepare(`SELECT "table", "from", "to" FROM pragma_foreign_key_list(?)`).all(entry.name) as unknown as ForeignKey[]);
       const unique = db.prepare(`SELECT info.name FROM pragma_index_list(?) AS list, pragma_index_info(list.name) AS info WHERE list."unique" = 1`).all(entry.name) as { name: string }[];
       const keys = new Set([...columns.filter((column) => column.primaryKey).map((column) => column.name), ...unique.map((column) => column.name)]);
-      return { name: entry.name, columns, foreignKeys, keys };
+      // The table's CHECKs and the conditions of triggers that guard its inserts.
+      const sources = (db.prepare(`SELECT sql FROM sqlite_schema WHERE tbl_name = ? AND type IN ('table', 'trigger') AND sql IS NOT NULL`).all(entry.name) as { sql: string }[]).map((row) => row.sql);
+      const hints = new Map(columns.flatMap((column) => {
+        const values = hintsFor(sources, column.name);
+        return values.length ? [[column.name, values] as const] : [];
+      }));
+      return { name: entry.name, columns, foreignKeys, keys, hints };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -89,13 +118,84 @@ function tables(db: DatabaseSync): Table[] {
  * allowed. Key columns keep the seven-value pool, which rows step through
  * without repeating.
  */
-function poolFor(column: Column, key: boolean): readonly SQLInputValue[] {
-  const pool = POOLS[affinity(column.type)];
+function poolFor(column: Column, key: boolean, wide: boolean): readonly SQLInputValue[] {
+  if (column.primaryKey && column.type.toUpperCase() === "INTEGER") return wide ? WIDE_ROWIDS : ROWIDS;
+  const kind = affinity(column.type);
+  const pool = (wide && WIDE[kind]) || POOLS[kind];
   return column.notNull || key ? pool : [pool[0]!, null, ...pool.slice(1)];
 }
 
-/** Seven rows by default: every pool value lands in every column once. */
-export function synthesizeRows(path: string, rowsPerTable = 7): SynthesisResult {
+// ---------------------------------------------------------------------------
+// Hints: values that common CHECK and trigger patterns accept. Generic pools
+// rarely satisfy an enum or a format, so the schema says what to try.
+
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const LITERAL = String.raw`'(?:[^']|'')*'|-?\d+(?:\.\d+)?`;
+
+function literal(text: string): SQLInputValue {
+  if (text.startsWith("'")) return text.slice(1, -1).replaceAll("''", "'");
+  return text.includes(".") ? Number(text) : Number.isSafeInteger(Number(text)) ? Number(text) : BigInt(text);
+}
+
+/** Seven distinct strings matching a GLOB pattern (classes like [0-9a-f], `?`, `*`). */
+function globValues(pattern: string): string[] {
+  const parts: string[][] = [];
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern[i]!;
+    if (char === "[") {
+      const end = pattern.indexOf("]", i + 2);
+      const body = pattern.slice(i + 1, end);
+      const set: string[] = [];
+      for (let j = 0; j < body.length; j++) {
+        if (body[j + 1] === "-" && j + 2 < body.length) {
+          for (let c = body.charCodeAt(j); c <= body.charCodeAt(j + 2); c++) set.push(String.fromCharCode(c));
+          j += 2;
+        } else set.push(body[j]!);
+      }
+      parts.push(set);
+      i = end;
+    } else if (char === "?") parts.push(["a", "b", "c", "d", "e", "f", "g"]);
+    else if (char === "*") parts.push(["x"]);
+    else parts.push([char]);
+  }
+  return Array.from({ length: 7 }, (_, row) => parts.map((set, position) => set[(row + position * 5) % set.length]!).join(""));
+}
+
+/** Seven distinct strings of exactly `length` characters (UUID-shaped at 36). */
+function lengthValues(length: number): string[] {
+  if (length === 36) return globValues("[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-4[0-9a-f][0-9a-f][0-9a-f]-[89ab][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]");
+  const hex = "0123456789abcdef";
+  return Array.from({ length: 7 }, (_, row) => Array.from({ length }, (_, i) => hex[(row + i * 5) % 16]).join(""));
+}
+
+/**
+ * Values that common constraint shapes on `column` accept, from CHECKs and
+ * trigger conditions: `IN (...)` lists, `= literal`, `length(...) = N` or
+ * `BETWEEN a AND b`, and `GLOB` patterns. Empty when none apply.
+ */
+export function hintsFor(sources: readonly string[], column: string): SQLInputValue[] {
+  const name = String.raw`(?:\bNEW\.)?(?:"${escape(column)}"|\b${escape(column)}\b)`;
+  const values: SQLInputValue[] = [];
+  for (const sql of sources) {
+    for (const match of sql.matchAll(new RegExp(String.raw`(?<!NOT\s)${name}\s+IN\s*\(((?:\s*(?:${LITERAL})\s*,?)+)\)`, "gi"))) {
+      values.push(...[...match[1]!.matchAll(new RegExp(LITERAL, "g"))].map((item) => literal(item[0])));
+    }
+    for (const match of sql.matchAll(new RegExp(String.raw`${name}\s*==?\s*(${LITERAL})`, "gi"))) values.push(literal(match[1]!));
+    const length = String.raw`length\(\s*(?:trim\(\s*)?${name}\s*\)?\s*\)`;
+    for (const match of sql.matchAll(new RegExp(String.raw`${length}\s*==?\s*(\d+)`, "gi"))) values.push(...lengthValues(Number(match[1])));
+    for (const match of sql.matchAll(new RegExp(String.raw`${length}\s+BETWEEN\s+(\d+)\s+AND\s+(\d+)`, "gi"))) {
+      values.push(...lengthValues(Math.max(Number(match[1]), Math.min(Number(match[2]), 12))));
+    }
+    for (const match of sql.matchAll(new RegExp(String.raw`${name}\s+(?:NOT\s+)?GLOB\s+'([^']*)'`, "gi"))) values.push(...globValues(match[1]!.replace(/\s+/g, "")));
+    for (const match of sql.matchAll(new RegExp(String.raw`${name}\s+LIKE\s+'([^']*)'`, "gi"))) {
+      values.push(...Array.from({ length: 7 }, (_, row) => match[1]!.replaceAll("%", `example.org/synthesized-${row}`).replaceAll("_", "a")));
+    }
+  }
+  return [...new Map(values.map((value) => [typeof value === "bigint" ? `${value}n` : JSON.stringify(value), value])).values()];
+}
+
+export function synthesizeRows(path: string, options: SynthesisOptions = {}): SynthesisResult {
+  const rowsPerTable = options.rows ?? 7;
   const db = new DatabaseSync(path);
   const rows: Record<string, number> = {};
   const skipped: Record<string, string> = {};
@@ -112,9 +212,11 @@ export function synthesizeRows(path: string, rowsPerTable = 7): SynthesisResult 
           key.table !== table.name && !done.has(key.table) && pending.some((other) => other.name === key.table)
           && table.columns.find((column) => column.name === key.from)?.notNull);
         if (waiting.length) continue;
-        const result = fillTable(db, table, rowsPerTable);
+        const result = fillTable(db, table, rowsPerTable, options.wideIntegers ?? false);
+        const existing = Number((db.prepare(`SELECT count(*) AS n FROM ${quote(table.name)}`).get() as { n: number }).n);
         if (result.added) rows[table.name] = result.added;
-        else skipped[table.name] = result.reason;
+        // A table the release already filled on open (a singleton, say) is not empty.
+        else if (!existing) skipped[table.name] = result.reason;
         done.add(table.name);
         pending.splice(pending.indexOf(table), 1);
         progress = true;
@@ -127,7 +229,7 @@ export function synthesizeRows(path: string, rowsPerTable = 7): SynthesisResult 
   return { rows, skipped };
 }
 
-function fillTable(db: DatabaseSync, table: Table, count: number): { added: number; reason: string } {
+function fillTable(db: DatabaseSync, table: Table, count: number, wide: boolean): { added: number; reason: string } {
   let added = 0;
   let reason = "";
   const parentValues = new Map<string, SQLInputValue[]>();
@@ -144,25 +246,34 @@ function fillTable(db: DatabaseSync, table: Table, count: number): { added: numb
   }
   for (let row = 0; row < count; row++) {
     // Retries move the other columns to their next pool values, keeping key columns at this row's own,
-    // distinct value. The last two attempts leave out defaulted columns, then nullable ones too.
+    // distinct value, and NULL different combinations of nullable columns (for "exactly one of" CHECKs).
+    // The last two attempts leave out defaulted columns, then nullable ones too.
     let inserted = false;
-    const attempts = 7;
+    const attempts = 10;
+    const nullable = table.columns.filter((column) => !column.notNull && !table.keys.has(column.name)).map((column) => column.name);
     for (let attempt = 0; attempt < attempts && !inserted; attempt++) {
       const omitDefaults = attempt >= attempts - 2;
       const omitNullable = attempt === attempts - 1;
+      const nulled = new Set(nullable.filter((_, i) => attempt > 0 && attempt < attempts - 2 && ((attempt >> (i % 3)) & 1) === 1));
       const values = new Map<string, SQLInputValue>();
       for (const column of table.columns) {
         const key = table.keys.has(column.name);
         if (!key && omitDefaults && column.hasDefault) continue;
         if (!key && omitNullable && !column.notNull) continue;
+        if (nulled.has(column.name)) {
+          values.set(column.name, null);
+          continue;
+        }
         const parents = parentValues.get(column.name);
         if (parents) {
-          if (parents.length) values.set(column.name, parents[(row + attempt) % parents.length]!);
+          // Each key column starts at its own parent, so two keys into one table can differ.
+          const shift = table.foreignKeys.findIndex((key) => key.from === column.name);
+          if (parents.length) values.set(column.name, parents[(row + attempt + shift) % parents.length]!);
           else if (!column.notNull) values.set(column.name, null);
           else return { added, reason: `no rows in the table its key ${column.name} references` };
           continue;
         }
-        const pool = poolFor(column, key);
+        const pool = table.hints.get(column.name) ?? poolFor(column, key, wide);
         // Key columns step through their pool two values per row, so up to seven rows never repeat one.
         values.set(column.name, pool[(row * 2 + (key ? 0 : attempt * 3) + offset(table.name, column.name)) % pool.length]!);
       }
