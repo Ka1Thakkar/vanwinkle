@@ -53,7 +53,7 @@ async function main(): Promise<number> {
   if (command === "fixtures" && sub === "verify") {
     const problems = await verifyFixtures(common);
     for (const problem of problems) console.log(`✗ ${problem}`);
-    if (!problems.length) console.log("✓ fixtures intact, one per schema version");
+    if (!problems.length) console.log("✓ fixtures intact, none missing");
     return problems.length ? 1 : 0;
   }
   if (command === "releases" && sub === "discover") {
