@@ -10,6 +10,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { CrashEvent } from "../crash/instrument.ts";
+import { killSelf } from "../crash/kill.ts";
 import { plainValue } from "../plain.ts";
 import type { ChildJob, ChildResult } from "./protocol.ts";
 
@@ -69,7 +70,7 @@ try {
     await runtime.seed(handle, release, module);
     if (job.abandon) {
       result({ status: "ok" });
-      process.kill(process.pid, "SIGKILL");
+      killSelf();
     }
   }
   stage = "runtime.probe";
