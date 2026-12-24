@@ -132,6 +132,69 @@ export function skipped(report: CheckReport, check: string, fixture: string): bo
   return report.untested.some((entry) => entry.check === check && entry.fixture === name);
 }
 
+/** Room for the details lists: GitHub rejects a job summary over 1 MiB. */
+const SUMMARY_GROUPS = 50;
+
+/**
+ * Markdown for a GitHub job summary: a headline, a fixture × check matrix,
+ * then each failure once with its crash points and repro command, and the
+ * warnings folded away.
+ */
+export function formatMarkdown(report: CheckReport, options: { readonly strict?: boolean } = {}): string {
+  const { passed, summary } = jsonReport(report, options);
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const lines = [
+    `## vanwinkle: ${passed ? "✅ passed" : "❌ failed"} · ${plural(summary.failures, "failure")}, ${plural(summary.warnings, "warning")}${options.strict && summary.warnings ? " (strict)" : ""}`,
+    "",
+    `${code(report.subject)} → target ${code(report.target)} · ${plural(report.fixtures.length, "fixture")} · ${report.stats.releaseRuns} release runs · ${report.stats.crashPoints} crash points · ${(report.stats.durationMs / 1000).toFixed(1)} s`,
+    "",
+  ];
+  const cell = (findings: readonly ReportedFinding[]) =>
+    findings.some((f) => f.severity === "fail") ? "❌" : findings.length ? "⚠️" : "✅";
+  const matching = (check: string, fixture?: string) =>
+    report.findings.filter((f) => f.check === check && (fixture === undefined || f.fixture === fixture));
+  const columns = report.checks.filter((name) => PER_FIXTURE.includes(name));
+  if (columns.length && report.fixtures.length) {
+    lines.push(`| fixture | ${columns.join(" | ")} |`, `|---|${columns.map(() => ":-:").join("|")}|`);
+    for (const fixture of report.fixtures) {
+      const cells = columns.map((name) => skipped(report, name, fixture) ? "–" : cell(matching(name, fixture)));
+      lines.push(`| ${md(fixture)}${matching("fixtures", fixture).length ? " ❌" : ""} | ${cells.join(" | ")} |`);
+    }
+    lines.push("");
+    if (report.untested.length) lines.push("– not run: no upgraded database to test.", "");
+  }
+  const whole = report.checks.filter((name) => WHOLE_RUN[name]).map((name) => `${name} (${WHOLE_RUN[name]}) ${skipped(report, name, "target") ? "–" : cell(matching(name))}`);
+  if (whole.length) lines.push(whole.join(" · "), "");
+
+  const groups = groupFindings(report.findings);
+  const section = (severity: "fail" | "warn") => {
+    const chosen = groups.filter((group) => group.finding.severity === severity);
+    const items = chosen.slice(0, SUMMARY_GROUPS).map(({ finding, points }) => {
+      const [first, ...rest] = finding.message.split("\n");
+      const where = points.length ? ` at ${plural(points.length, "crash point")}: ${points.slice(0, 3).map(md).join("; ")}${points.length > 3 ? "; …" : ""}` : "";
+      const repro = finding.severity === "fail" && finding.check !== "fixtures" ? ` · repro: ${code(`vanwinkle explain ${finding.id}`)}` : "";
+      return [`- **${md(finding.check)} · ${md(finding.fixture)}** ${md(first!)}${where}${repro}`, ...rest.map((line) => `  ${md(line)}`)].join("\n");
+    });
+    if (chosen.length > SUMMARY_GROUPS) items.push(`- … and ${chosen.length - SUMMARY_GROUPS} more; see the JSON or JUnit report.`);
+    return items;
+  };
+  const fails = section("fail");
+  if (fails.length) lines.push("### Failures", "", ...fails, "");
+  const warns = section("warn");
+  if (warns.length) lines.push("<details><summary>Warnings</summary>", "", ...warns, "", "</details>", "");
+  return `${lines.join("\n")}\n`;
+}
+
+/** Text from findings, made inert in Markdown: no HTML, table breaks or emphasis. */
+function md(text: string): string {
+  return text.replace(/[\\`*_[\]<>|&#]/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+/** A Markdown code span. Entities do not decode inside one, so only backticks and line breaks are replaced. */
+function code(text: string): string {
+  return `\`${text.replace(/[`\r\n]/g, "'")}\``;
+}
+
 function xml(text: string): string {
   // Characters XML 1.0 cannot hold at all are dropped; the rest are escaped.
   return text

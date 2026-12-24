@@ -132,7 +132,7 @@ export interface Config {
   readonly deterministic?: boolean | { readonly now?: number };
   /** How `vanwinkle releases discover` finds releases in git history. */
   readonly discover?: DiscoverConfig;
-  /** Where built releases are cached. Default `$XDG_CACHE_HOME/vanwinkle` or `~/.cache/vanwinkle`. */
+  /** Where built releases are cached. Default `$VANWINKLE_CACHE_DIR`, else `$XDG_CACHE_HOME/vanwinkle` or `~/.cache/vanwinkle`. */
   readonly cacheDir?: string;
   /** How long one release process may run, in milliseconds, before it counts as hung. Default 60 000. */
   readonly timeoutMs?: number;

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+
+  # Runs the Action from this commit on the test app, once clean and once with a planted bug.
+  action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci --omit=dev
+      - name: Capture fixtures
+        run: |
+          for app in good autocommitlimited; do
+            node src/cli.ts fixtures capture --config "test/subject/configs/$app.config.ts" --fixtures "$RUNNER_TEMP/fixtures-$app"
+          done
+
+      - name: Good app
+        id: good
+        uses: ./
+        with:
+          config: test/subject/configs/good.config.ts
+          fixtures: ${{ runner.temp }}/fixtures-good
+
+      - name: App that migrates without a transaction
+        id: buggy
+        uses: ./
+        continue-on-error: true
+        with:
+          config: configs/autocommitlimited.config.ts
+          working-directory: test/subject
+          fixtures: ${{ runner.temp }}/fixtures-autocommitlimited
+          checks: upgrade,crash
+          keep-failures: "1"
+          artifact-name: planted-bug
+          retention-days: "1"
+
+      - name: Download what the failing run uploaded
+        uses: actions/download-artifact@v8
+        with:
+          name: planted-bug
+          path: ${{ runner.temp }}/downloaded
+
+      - name: Verify outputs
+        env:
+          GOOD: ${{ steps.good.outputs.passed }} ${{ steps.good.outputs.failures }}
+          BUGGY_OUTCOME: ${{ steps.buggy.outcome }}
+          BUGGY_PASSED: ${{ steps.buggy.outputs.passed }}
+          BUGGY_FAILURES: ${{ steps.buggy.outputs.failures }}
+        run: |
+          set -x
+          [ "$GOOD" = "true 0" ]
+          [ "$BUGGY_OUTCOME" = "failure" ]
+          [ "$BUGGY_PASSED" = "false" ]
+          [ "$BUGGY_FAILURES" -gt 0 ]
+          cd "$RUNNER_TEMP/downloaded"
+          test -s report.json
+          test -s junit.xml
+          grep -E '^crash/.*  reproduced  ' failures/index.txt
+          find failures -name '*.sqlite' | grep .

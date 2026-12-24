@@ -5,6 +5,7 @@
  *
  *   node child.ts <job.json>
  */
+import "../self.ts";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";

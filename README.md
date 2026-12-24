@@ -166,6 +166,8 @@ vanwinkle fixtures capture   # one frozen fixture per schema version, written by
 vanwinkle fixtures verify    # hashes intact, no fixture missing
 vanwinkle check              # every check; --checks crash,retreat for a subset
                              # --format json (versioned, with a summary) or junit for CI
+                             # --json, --junit and --summary write files as well
+                             # --keep-failures <dir> keeps the databases of failures
 vanwinkle explain <id>       # re-run one failure (ids follow "repro:") and keep its databases
 ```
 
@@ -173,6 +175,41 @@ vanwinkle explain <id>       # re-run one failure (ids follow "repro:") and keep
 crash point, then leaves every step's database (golden, crashed, recovered,
 and so on) in a temporary directory for you to open. Copies of private
 databases are deleted as usual unless you pass `--keep-private`.
+
+## GitHub Action
+
+```yaml
+- uses: actions/checkout@v7
+  with:
+    fetch-depth: 0        # needed when releases are built from git history
+- run: npm ci             # if your config or releases import your dependencies
+- uses: Ka1Thakkar/vanwinkle@main
+  with:
+    config: vanwinkle.config.ts
+```
+
+The job summary shows a fixture × check matrix, then each failure with its
+`repro:` command. When a run fails, the JSON and JUnit reports and the
+databases of up to five distinct failures are uploaded as an artifact.
+`captured` databases are private by default, and copies of private databases
+are never uploaded. A config can import `vanwinkle` without installing it.
+Commit your fixtures: the Action checks them, it does not capture them.
+
+| Input | Default | |
+|---|---|---|
+| `config` | `vanwinkle.config.ts` | relative to `working-directory` |
+| `working-directory` | `.` | |
+| `checks` | every check | comma-separated subset |
+| `fixtures` | from the config | fixtures directory |
+| `jobs` | CPUs − 1 | parallel processes |
+| `strict` | `false` | fail on warnings too |
+| `keep-failures` | `5` | how many failures' databases to upload; `0` for none |
+| `artifact-name` | `vanwinkle` | set it per job in a matrix |
+| `retention-days` | `7` | |
+| `cache` | `true` | cache releases built from git history |
+
+Outputs: `passed`, `failures`, `warnings`, `report` (JSON path) and `junit`
+(XML path). It runs on Linux and macOS runners.
 
 ## Research basis
 

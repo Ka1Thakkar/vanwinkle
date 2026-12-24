@@ -19,7 +19,20 @@ function git(repo: string, args: readonly string[], input?: Buffer): Buffer {
 }
 
 export function resolveCommit(repo: string, ref: string): string {
-  return git(repo, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).toString().trim();
+  try {
+    return git(repo, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).toString().trim();
+  } catch (error) {
+    if (!isShallow(repo)) throw error;
+    throw new Error(`${(error as Error).message}\n${repo} is a shallow clone, so older commits are missing. Fetch the full history (actions/checkout: fetch-depth: 0).`);
+  }
+}
+
+function isShallow(repo: string): boolean {
+  try {
+    return git(repo, ["rev-parse", "--is-shallow-repository"]).toString().trim() === "true";
+  } catch {
+    return false;
+  }
 }
 
 export interface CommitInfo {
