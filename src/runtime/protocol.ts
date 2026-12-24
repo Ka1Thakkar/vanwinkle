@@ -5,6 +5,8 @@ export interface ChildJob {
   readonly releaseId: string;
   /** The release's database module, already built if it came from git. */
   readonly modulePath: string;
+  /** `Release.directory`, resolved. */
+  readonly directory: string;
   readonly dbPath: string;
   readonly workDir: string;
   readonly resultPath: string;

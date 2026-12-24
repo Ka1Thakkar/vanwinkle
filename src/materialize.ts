@@ -1,20 +1,29 @@
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { build, version as esbuildVersion } from "esbuild";
+import { releasePath, trackPath } from "./cleanup.ts";
+import type { CommandRuntime, Release } from "./config.ts";
 import { applyPatch, archiveTree, resolveCommit } from "./git.ts";
+import { commandEnvironment, execute, resolveCommand } from "./runtime/command.ts";
 
-/** A release built from a commit of a git repository. */
+/** A release taken from a commit of a git repository. */
 export interface GitSource {
   /** Path to the repository. Relative paths resolve from the config file's directory. */
   readonly repo: string;
   /** Commit (or any ref; it is resolved to a commit). Prefer full commit hashes. */
   readonly commit: string;
-  /** The release's database module, as a path inside the tree. TypeScript is fine. */
-  readonly entry: string;
+  /** The release's database module, as a path inside the tree. TypeScript is fine. The node runtime needs it. */
+  readonly entry?: string;
   /** Bare import specifiers mapped to paths inside the tree, for workspace packages. */
   readonly alias?: Readonly<Record<string, string>>;
+  /**
+   * Files or folders the module reads while it runs, such as a migrations
+   * folder. They are put next to the built module under the same paths, in
+   * `release.directory`.
+   */
+  readonly assets?: readonly string[];
   /** Only extract these paths from the tree (faster for large repositories). Default: everything. */
   readonly include?: readonly string[];
   /** Directories to resolve third-party packages from, relative to the config file. */
@@ -41,17 +50,12 @@ export function defaultCacheDirectory(): string {
  * instrumentation sees every call the release makes.
  */
 export async function materialize(source: GitSource, baseDirectory: string, cacheDirectory: string): Promise<string> {
-  const repo = resolve(baseDirectory, source.repo);
-  const commit = resolveCommit(repo, source.commit);
-  const include = [...(source.include ?? [])].sort();
+  const { repo, commit, include, patches } = resolveSource(source, baseDirectory);
   const nodePaths = (source.nodePaths ?? []).map((path) => resolve(baseDirectory, path));
-  const patches = (source.patches ?? []).map((path) => {
-    const absolute = resolve(baseDirectory, path);
-    if (!existsSync(absolute)) throw new Error(`Patch ${path} does not exist`);
-    return { path: absolute, digest: createHash("sha256").update(readFileSync(absolute)).digest("hex") };
-  });
+  // Undefined without assets, so builds cached before they existed stay valid.
+  const assets = source.assets?.length ? [...source.assets].sort() : undefined;
   const key = createHash("sha256")
-    .update(JSON.stringify({ BUILD_FORMAT, esbuildVersion, commit, entry: source.entry, alias: sortKeys(source.alias ?? {}), include, nodePaths, patches: patches.map((p) => p.digest) }))
+    .update(JSON.stringify({ BUILD_FORMAT, esbuildVersion, commit, entry: source.entry, alias: sortKeys(source.alias ?? {}), include, nodePaths, patches: patches.map((p) => p.digest), assets }))
     .digest("hex")
     .slice(0, 24);
   const output = join(cacheDirectory, "builds", key, "release.mjs");
@@ -64,8 +68,12 @@ export async function materialize(source: GitSource, baseDirectory: string, cach
     if (isAbsolute(path) || path.split(/[\\/]/).includes("..")) throw new Error(`${path} must be a relative path inside the repository`);
     return join(tree, path);
   };
-  const entry = inTree(source.entry);
+  const entry = inTree(source.entry!);
   if (!existsSync(entry)) throw new Error(`${source.entry} does not exist at ${commit.slice(0, 12)} in ${repo}`);
+
+  for (const asset of assets ?? []) {
+    if (!existsSync(inTree(asset))) throw new Error(`The asset ${asset} does not exist at ${commit.slice(0, 12)} in ${repo}${include.length ? " (or include leaves it out)" : ""}`);
+  }
 
   mkdirSync(join(cacheDirectory, "builds"), { recursive: true });
   const staging = mkdtempSync(join(cacheDirectory, "builds", `.${key}-`));
@@ -86,8 +94,13 @@ export async function materialize(source: GitSource, baseDirectory: string, cach
       absWorkingDir: tree,
     });
     if (result.errors.length) throw new Error(result.errors.map((e) => e.text).join("\n"));
-    mkdirSync(join(cacheDirectory, "builds", key), { recursive: true });
-    if (!existsSync(output)) renameSync(join(staging, "release.mjs"), output); // replaces atomically if another run got there first
+    for (const asset of assets ?? []) cpSync(inTree(asset), join(staging, asset), { recursive: true });
+    // Module and assets appear together, or another run got there first.
+    try {
+      renameSync(staging, dirname(output));
+    } catch (error) {
+      if (!existsSync(output)) throw error;
+    }
   } catch (error) {
     const messages = (error as { errors?: { text: string; location?: { file: string; line: number } }[] }).errors;
     const detail = messages?.length
@@ -98,6 +111,77 @@ export async function materialize(source: GitSource, baseDirectory: string, cach
     rmSync(staging, { recursive: true, force: true });
   }
   return output;
+}
+
+function resolveSource(source: GitSource, baseDirectory: string) {
+  const repo = resolve(baseDirectory, source.repo);
+  const patches = (source.patches ?? []).map((path) => {
+    const absolute = resolve(baseDirectory, path);
+    if (!existsSync(absolute)) throw new Error(`Patch ${path} does not exist`);
+    return { path: absolute, digest: digestFile(absolute) };
+  });
+  return { repo, commit: resolveCommit(repo, source.commit), include: [...(source.include ?? [])].sort(), patches };
+}
+
+const digestFile = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+
+/** How long a release's `build` command may run: it may install dependencies. */
+const BUILD_TIMEOUT_MS = 30 * 60_000;
+
+/**
+ * Checks a release out for the command runtime and runs its `build` command
+ * there, once per commit and command. Builds write absolute paths into their
+ * output, so the directory is never moved: a pointer file, published last,
+ * names the one that is finished.
+ */
+export async function checkOut(baseDirectory: string, release: Release, runtime: CommandRuntime, cacheDirectory: string): Promise<string> {
+  const { repo, commit, include, patches } = resolveSource(release.source!, baseDirectory);
+  const values = { config: baseDirectory, release: release.id, version: String(release.schemaVersion) };
+  // The key has the command as written, with {directory} still in it, since each checkout has its own.
+  const command = runtime.command.build && resolveCommand(runtime.command.build, release, { ...values, directory: "{directory}" });
+  // A build script beside the config is part of the build.
+  const scripts = (command ?? []).filter((part) => isAbsolute(part) && statSync(part, { throwIfNoEntry: false })?.isFile()).map(digestFile);
+  const key = createHash("sha256")
+    .update(JSON.stringify({ commit, include, patches: patches.map((p) => p.digest), command, scripts, env: command && runtime.command.env, platform: command && [process.platform, process.arch] }))
+    .digest("hex")
+    .slice(0, 24);
+  const parent = join(cacheDirectory, "checkouts", key);
+  const pointer = join(parent, "ready");
+  const ready = () => {
+    if (!existsSync(pointer)) return undefined;
+    const directory = join(parent, readFileSync(pointer, "utf8").trim());
+    if (!existsSync(directory)) throw new Error(`The cached checkout ${directory} is gone; delete ${parent} to make it again`);
+    return directory;
+  };
+  const existing = ready();
+  if (existing) return existing;
+
+  mkdirSync(parent, { recursive: true });
+  const directory = trackPath(mkdtempSync(join(parent, "tree-")));
+  const staged = `${directory}.ready`;
+  let published = false;
+  try {
+    archiveTree(repo, commit, directory, include);
+    for (const patch of patches) applyPatch(directory, patch.path);
+    if (command) {
+      const run = await execute(command.map((part) => part.replaceAll("{directory}", directory)), directory, commandEnvironment(runtime, { ...values, directory }), BUILD_TIMEOUT_MS);
+      if (run.code !== 0) {
+        const lines = `${run.stdout}\n${run.stderr}`.trim().split("\n").slice(-20).join("\n  ");
+        throw new Error(`Building ${release.id} failed (${run.timedOut ? "timed out" : run.signal ?? `exit code ${run.code}`}): ${command.join(" ")}\n  ${lines}`);
+      }
+    }
+    writeFileSync(staged, directory.slice(parent.length + 1));
+    try {
+      linkSync(staged, pointer); // fails if another run published its checkout first
+      published = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  } finally {
+    rmSync(staged, { force: true });
+    releasePath(directory, published);
+  }
+  return ready()!;
 }
 
 /** Moves a finished tree into the cache, unless another run put the same one there first. */

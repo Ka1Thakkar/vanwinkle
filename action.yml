@@ -87,7 +87,9 @@ runs:
       if: inputs.cache == 'true'
       uses: actions/cache/restore@v6
       with:
-        path: ${{ runner.temp }}/vanwinkle-cache/builds
+        path: |
+          ${{ runner.temp }}/vanwinkle-cache/builds
+          ${{ runner.temp }}/vanwinkle-cache/checkouts
         key: vanwinkle-builds-${{ runner.os }}-newest
         restore-keys: vanwinkle-builds-${{ runner.os }}-
 
@@ -128,15 +130,19 @@ runs:
         else
           echo "passed=false" >> "$GITHUB_OUTPUT"
         fi
-        if [ -d "$VANWINKLE_CACHE_DIR/builds" ]; then
-          echo "builds=$(ls "$VANWINKLE_CACHE_DIR/builds" | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+        # Finished ones only: a checkout whose build failed has no ready file.
+        names=$(cd "$VANWINKLE_CACHE_DIR" 2>/dev/null && ls -d builds/*/ checkouts/*/ready 2>/dev/null || true)
+        if [ -n "$names" ]; then
+          echo "builds=$(echo "$names" | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
         fi
 
     - name: Save release builds
       if: inputs.cache == 'true' && steps.check.outputs.builds != '' && steps.cache.outputs.cache-matched-key != format('vanwinkle-builds-{0}-{1}', runner.os, steps.check.outputs.builds)
       uses: actions/cache/save@v6
       with:
-        path: ${{ runner.temp }}/vanwinkle-cache/builds
+        path: |
+          ${{ runner.temp }}/vanwinkle-cache/builds
+          ${{ runner.temp }}/vanwinkle-cache/checkouts
         key: vanwinkle-builds-${{ runner.os }}-${{ steps.check.outputs.builds }}
 
     - name: Upload reports and kept databases

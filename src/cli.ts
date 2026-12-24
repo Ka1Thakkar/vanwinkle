@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { check, CHECKS, parseFindingId, type CheckName, type CheckReport } from "./check.ts";
 import { captureFixtures, verifyFixtures } from "./fixtures.ts";
-import { importConfig, loadConfig, releaseModule } from "./config.ts";
+import { importConfig, loadConfig, prepareRelease } from "./config.ts";
 import { discoverReleases } from "./releases.ts";
 import { formatJUnit, formatMarkdown, formatReport, groupFindings, jsonReport } from "./report.ts";
 
@@ -92,7 +92,7 @@ async function main(): Promise<number> {
   if (command === "releases" && sub === "discover") {
     const config = await importConfig(configPath);
     if (!config.discover) throw new Error("Add a discover section to the config first");
-    const result = discoverReleases(config.discover, dirname(configPath));
+    const result = discoverReleases(config.discover, dirname(configPath), config.migrations);
     for (const release of result.releases) {
       console.log(`${String(release.schemaVersion).padStart(4)}  ${release.id.padEnd(20)} ${release.date.slice(0, 10)}  ${release.subject}`);
     }
@@ -104,7 +104,7 @@ async function main(): Promise<number> {
   if (command === "releases" && sub === "build") {
     const loaded = await loadConfig(configPath);
     for (const release of loaded.config.releases) {
-      console.log(`${release.id.padEnd(20)} ${await releaseModule(loaded, release)}`);
+      console.log(`${release.id.padEnd(20)} ${await prepareRelease(loaded, release).then(({ module, directory }) => module ?? directory)}`);
     }
     return 0;
   }

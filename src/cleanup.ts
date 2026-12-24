@@ -9,12 +9,12 @@ import { join } from "node:path";
  * too, not only a normal finish.
  */
 const paths = new Set<string>();
-const children = new Set<ChildProcess>();
+const running = new Set<() => void>();
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 let listening = false;
 
 function onSignal(signal: NodeJS.Signals): void {
-  for (const child of children) child.kill("SIGKILL");
+  for (const stop of running) stop();
   for (const path of paths) {
     try { removeTree(path); } catch { /* nothing more to do on the way out */ }
   }
@@ -41,8 +41,8 @@ function stopListening(): void {
  * loop to deliver those first.
  */
 function settle(): void {
-  if (paths.size + children.size) return;
-  setImmediate(() => { if (listening && !(paths.size + children.size)) stopListening(); }).unref();
+  if (paths.size + running.size) return;
+  setImmediate(() => { if (listening && !(paths.size + running.size)) stopListening(); }).unref();
 }
 
 export function trackPath(path: string): string {
@@ -57,17 +57,22 @@ export function trackedDirectory(prefix: string): string {
   return trackPath(mkdtempSync(prefix));
 }
 
-/** Deletes a tracked path. */
-export function releasePath(path: string): void {
-  removeTree(path);
+/** Stops tracking a path, and deletes it unless it is to be kept. */
+export function releasePath(path: string, keep = false): void {
+  if (!keep) removeTree(path);
   paths.delete(path);
   settle();
 }
 
 export function trackChild(child: ChildProcess): void {
-  children.add(child);
+  child.once("close", trackRunning(() => child.kill("SIGKILL")));
+}
+
+/** Calls `stop` if vanwinkle is interrupted, until the returned function is called. */
+export function trackRunning(stop: () => void): () => void {
   listen();
-  child.once("close", () => { children.delete(child); settle(); });
+  running.add(stop);
+  return () => { running.delete(stop); settle(); };
 }
 
 /** Deletes a file or directory, even one an app left without permissions. */

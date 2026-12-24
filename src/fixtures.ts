@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { loadConfig, releaseModule, type LoadedConfig, type Release } from "./config.ts";
+import { loadConfig, type LoadedConfig, type Release } from "./config.ts";
 import { releasePath, trackPath } from "./cleanup.ts";
-import { Scratch, sha256File } from "./files.ts";
-import { DEFAULT_TIMEOUT_MS, runChild } from "./runtime/node.ts";
+import { Scratch, sha256File, stateOf } from "./files.ts";
+import { runRelease } from "./runtime/run.ts";
 import { compareStates, readState } from "./sqlite/inspect.ts";
 import { synthesizeRows, type SynthesisResult } from "./synthesize.ts";
 
@@ -128,7 +128,7 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
       const abandon = variant === "wal-pending";
       const synthetic = variant === "synthesized";
       // A synthesized fixture starts from the empty database the release creates on first open.
-      const { result } = await runChild({ configPath: loaded.path, releaseId: release.id, modulePath: await releaseModule(loaded, release), dbPath, workDir: work, op: synthetic ? "open" : "seed", abandon }, loaded.config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+      const { result } = await runRelease(loaded, release, work, { op: synthetic ? "open" : "seed", abandon });
       if (result.status !== "ok") {
         throw new Error(`Capturing ${id} with ${release.id} failed: ${"message" in result ? result.message : result.status}`);
       }
@@ -138,11 +138,15 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
       } else {
         checkpoint(dbPath);
       }
+      if (!existsSync(dbPath)) throw new Error(`Capturing ${id}: ${release.id} did not create ${loaded.database} when opened`);
+      const { version } = stateOf(work, loaded.database, loaded.config.migrations?.version);
+      if (version !== release.schemaVersion) {
+        throw new Error(`Capturing ${id}: ${release.id} created a database at schema version ${version}, but the config says it writes ${release.schemaVersion}`);
+      }
       let synthesized: SynthesisResult | undefined;
       if (synthetic) {
-        if (!existsSync(dbPath)) throw new Error(`Capturing ${id}: ${release.id} did not create ${loaded.database} when opened`);
         const options = loaded.config.fixtures?.synthesize;
-        synthesized = synthesizeRows(dbPath, typeof options === "object" ? options : {});
+        synthesized = synthesizeRows(dbPath, typeof options === "object" ? options : {}, loaded.config.migrations ? [loaded.config.migrations.table] : []);
         checkpoint(dbPath);
       }
       const sidecars = [];

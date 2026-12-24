@@ -1,4 +1,4 @@
-import { defineConfig, type Config } from "../../src/index.ts";
+import { defineConfig, type Config, type Runtime } from "../../src/index.ts";
 
 interface AppOptions {
   readonly transactional?: boolean;
@@ -19,7 +19,7 @@ interface Handle {
 }
 
 /** The synthetic notes app at three schema versions, with one bug switched on. */
-export function variant(bugs: AppOptions = {}, overrides: Partial<Config> = {}): Config {
+export function variant(bugs: AppOptions = {}, overrides: Partial<Config> = {}): Config & { runtime: Runtime } {
   return defineConfig({
     subject: "notes",
     database: "notes.sqlite",
@@ -50,5 +50,5 @@ export function variant(bugs: AppOptions = {}, overrides: Partial<Config> = {}):
     },
     invariants: [{ name: "note bodies are never empty", sql: "SELECT id FROM notes WHERE trim(body) = ''" }],
     ...overrides,
-  });
+  }) as Config & { runtime: Runtime };
 }

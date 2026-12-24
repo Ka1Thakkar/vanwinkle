@@ -9,6 +9,7 @@ import "../self.ts";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import type { Runtime } from "../config.ts";
 import type { CrashEvent } from "../crash/instrument.ts";
 import { killSelf } from "../crash/kill.ts";
 import { plainValue } from "../plain.ts";
@@ -40,9 +41,10 @@ if (job.crash) {
 }
 
 const loaded = await loadConfig(job.configPath);
-const release = loaded.config.releases.find((r) => r.id === job.releaseId);
-if (!release) throw new Error(`Unknown release ${job.releaseId}`);
-const runtime = loaded.config.runtime;
+const configured = loaded.config.releases.find((r) => r.id === job.releaseId);
+if (!configured) throw new Error(`Unknown release ${job.releaseId}`);
+const release = { ...configured, directory: job.directory };
+const runtime = loaded.config.runtime as Runtime;
 if (loaded.config.deterministic && job.op !== "seed") {
   const { installDeterminism } = await import("./determinism.ts");
   threads.deterministic = typeof loaded.config.deterministic === "object" ? loaded.config.deterministic : {};

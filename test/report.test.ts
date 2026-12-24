@@ -40,14 +40,14 @@ describe("reports", () => {
 
   it("JUnit marks checks skipped on a fixture the upgrade failed on", () => {
     const broken = { id: "upgrade/schema-2", check: "upgrade", severity: "fail", fixture: "schema-2", message: "r3 failed on it: boom" } as const;
-    const xml = formatJUnit(report([broken], [{ check: "crash", fixture: "schema-2" }]));
+    const xml = formatJUnit(report([broken], [{ check: "crash", fixture: "schema-2", reason: "no upgraded database to test" }]));
     assert.match(xml, /name="schema-2">\n      <skipped message="could not run: no upgraded database to test" \/>/);
     assert.match(xml, /classname="vanwinkle.upgrade" name="schema-2">\n      <failure/);
   });
 
   it("Markdown summary has a matrix, failures with repro, folded warnings, and inert text", () => {
     const broken = { id: "upgrade/schema-2", check: "upgrade", severity: "fail", fixture: "schema-2", message: "r3 failed on it: <script>|x|" } as const;
-    const text = formatMarkdown(report([failure, warning, broken], [{ check: "crash", fixture: "schema-2" }]));
+    const text = formatMarkdown(report([failure, warning, broken], [{ check: "crash", fixture: "schema-2", reason: "no upgraded database to test" }]));
     assert.match(text, /^## vanwinkle: ❌ failed · 2 failures, 1 warning\n/);
     assert.match(text, /\| fixture \| upgrade \| crash \|\n\|---\|:-:\|:-:\|/);
     assert.match(text, /\| schema-1 \| ✅ \| ❌ \|/);
@@ -57,7 +57,8 @@ describe("reports", () => {
     assert.match(text, /<details><summary>Warnings<\/summary>[^]*files left behind/);
     assert.ok(!text.includes("<script>") && !text.includes("|x|"), text);
     assert.match(formatMarkdown(report([warning]), { strict: true }), /❌ failed · 0 failures, 1 warning \(strict\)/);
-    assert.match(formatMarkdown(report([broken], [{ check: "retreat", fixture: "target" }])), /retreat \(target\) –/);
+    assert.match(formatMarkdown(report([broken], [{ check: "retreat", fixture: "target", reason: "no upgraded database to test" }])), /retreat \(target\) –/);
+    assert.match(text, /– not run: no upgraded database to test\./);
     assert.match(formatMarkdown(report([])), /✅ passed · 0 failures, 0 warnings/);
   });
 });
