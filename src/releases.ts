@@ -84,12 +84,12 @@ export function discoverReleases(discover: DiscoverConfig, configDirectory: stri
   const releases: DiscoveredRelease[] = [];
   const skipped: string[] = [];
   let highest = -Infinity;
-  let last: { repo: string; commit: string; version: number } | undefined;
+  let last: { repo: string; commit: string; version: number; text: string } | undefined;
   // The newest commit at the current highest version whose file differs from
   // the introducing commit's. Migrations edited after they were introduced
   // show up as a second release at the same version.
   let introducedText: string | undefined;
-  let edited: { repo: string; info: CommitInfo } | undefined;
+  let edited: { repo: string; info: CommitInfo; text: string } | undefined;
   const flushEdited = () => {
     if (!edited) return;
     releases.push({
@@ -120,16 +120,16 @@ export function discoverReleases(discover: DiscoverConfig, configDirectory: stri
       } else if (text !== introducedText) {
         // Kept even if a later commit restores the original: databases from
         // this commit exist either way.
-        edited = { repo, info };
+        edited = { repo, info, text: text! };
       }
     }
     const tip = resolveCommit(repo, source.ref);
     const tipText = showFile(repo, tip, discover.file);
     const tipVersion = tipText === undefined ? undefined : schemaVersionIn(tipText, discover.pattern);
-    if (tipVersion !== undefined) last = { repo, commit: tip, version: tipVersion };
+    if (tipVersion !== undefined) last = { repo, commit: tip, version: tipVersion, text: tipText! };
   }
-  // For the newest version, the head release stands in for its last edit.
-  if (!(last && last.version === highest && last.commit !== releases.at(-1)?.commit)) flushEdited();
+  // For the newest version, the head release stands in for its last edit, unless the edit was undone since.
+  if (!(last && last.version === highest && last.text === edited?.text && last.commit !== releases.at(-1)?.commit)) flushEdited();
   if (!releases.length) throw new Error(`No schema versions found in the history of ${discover.file}`);
 
   // The target is what ships next: the tip of the newest history.

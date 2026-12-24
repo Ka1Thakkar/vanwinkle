@@ -10,7 +10,7 @@ export interface Token {
   readonly end: number;
 }
 
-/** Tokens of `sql`, without whitespace and comments. Throws on an unterminated literal or comment. */
+/** Tokens of `sql`, without whitespace and comments. Throws on an unterminated literal. As in SQLite, a /* comment may run to the end. */
 export function tokenize(sql: string): Token[] {
   const tokens: Token[] = [];
   let i = 0;
@@ -26,8 +26,7 @@ export function tokenize(sql: string): Token[] {
     }
     if (c === "/" && sql[i + 1] === "*") {
       const close = sql.indexOf("*/", i + 2);
-      if (close < 0) throw new Error("unterminated comment");
-      i = close + 2;
+      i = close < 0 ? sql.length : close + 2;
       continue;
     }
     if (c === "'" || c === '"' || c === "`") {
@@ -114,8 +113,9 @@ export function statementLabel(sql: string, words = 4): string {
 }
 
 /**
- * Normalises schema SQL: drops comments and collapses whitespace outside
- * literals, so formatting differences vanish but `DEFAULT 'a  b'` and
+ * Normalises schema SQL: drops comments, collapses whitespace outside
+ * literals and unquotes plain names (SQLite writes `"notes"` when it renames a
+ * table), so formatting differences vanish but `DEFAULT 'a  b'` and
  * `DEFAULT 'a b'` stay different.
  */
 export function normalizeSql(sql: string | null): string | null {
@@ -127,14 +127,93 @@ export function normalizeSql(sql: string | null): string | null {
     return sql.trim(); // unparseable: compare as written
   }
   if (tokens.at(-1)?.text === ";") tokens = tokens.slice(0, -1);
+  return render(tokens);
+}
+
+/** Words that mean something else without quotes. */
+const LITERAL_WORDS = /^(true|false|null|current_(time|date|timestamp))$/i;
+
+function render(tokens: readonly Token[]): string {
   let out = "";
   // As before: no space around ( ) and commas, one space elsewhere.
   const tight = (token: Token | undefined) => token?.kind === "punct" && ["(", ")", ","].includes(token.text);
   tokens.forEach((token, i) => {
     const previous = tokens[i - 1];
-    out += (!previous || tight(previous) || tight(token) ? "" : " ") + token.text;
+    out += (!previous || tight(previous) || tight(token) ? "" : " ") + (keyword(previous, "DEFAULT") ? token.text : plainName(token));
   });
   return out;
+}
+
+/** A quoted name without its quotes when it does not need them; any other token as written. */
+function plainName(token: Token): string {
+  const name = token.kind === "quoted" ? token.text.slice(1, -1) : "";
+  return /^[A-Za-z_][\w$]*$/.test(name) && !LITERAL_WORDS.test(name) ? name : token.text;
+}
+
+export interface Definitions {
+  /** The comma-separated items inside a CREATE statement's first parentheses, normalised. */
+  readonly items: readonly string[];
+  /** Every CHECK (...) in the statement, normalised. */
+  readonly checks: readonly string[];
+  /** Per item: what the pragmas do not report (collation, generated expression, deferral). */
+  readonly extras: readonly string[];
+  /** What follows the parentheses: table options, or a partial index's WHERE. */
+  readonly tail: string;
+  readonly autoincrement: boolean;
+}
+
+/** Reads the parts of CREATE TABLE and CREATE INDEX that SQLite's pragmas leave out. */
+export function definitions(sql: string | null): Definitions {
+  let tokens: Token[] = [];
+  try { tokens = tokenize(sql ?? ""); } catch { /* compared by the pragmas alone */ }
+  /** Index just past the group that opens at `open`. */
+  const groupEnd = (list: readonly Token[], open: number) => {
+    let depth = 0;
+    for (let i = open; i < list.length; i++) {
+      if (list[i]!.kind !== "punct") continue;
+      if (list[i]!.text === "(") depth++;
+      if (list[i]!.text === ")" && --depth === 0) return i + 1;
+    }
+    return list.length;
+  };
+  const isOpen = (token: Token | undefined) => token?.kind === "punct" && token.text === "(";
+  const open = tokens.findIndex(isOpen);
+  if (open < 0) return { items: [], checks: [], extras: [], tail: "", autoincrement: false };
+  const end = groupEnd(tokens, open);
+  const items: Token[][] = [[]];
+  let depth = 0;
+  for (const token of tokens.slice(open + 1, end - 1)) {
+    if (token.kind === "punct" && token.text === "(") depth++;
+    if (token.kind === "punct" && token.text === ")") depth--;
+    if (depth === 0 && token.kind === "punct" && token.text === ",") items.push([]);
+    else items.at(-1)!.push(token);
+  }
+  const checks: string[] = [];
+  const extras = items.map((item) => {
+    const found: string[] = [];
+    for (let i = 1; i < item.length; i++) {
+      if (keyword(item[i], "CHECK") && isOpen(item[i + 1])) i = groupEnd(item, i + 1) - 1; // its inside is not the column's
+      else if (keyword(item[i], "COLLATE")) found.push(`COLLATE ${plainName(item[i + 1]!).toUpperCase()}`);
+      else if (keyword(item[i], "AS") && isOpen(item[i + 1])) {
+        const close = groupEnd(item, i + 1);
+        found.push(`AS ${render(item.slice(i + 1, close))}`);
+        i = close - 1;
+      } else if (keyword(item[i], "DEFERRABLE")) {
+        found.push(render(item.slice(keyword(item[i - 1], "NOT") ? i - 1 : i, i + 3)));
+      }
+    }
+    item.forEach((token, i) => {
+      if (keyword(token, "CHECK") && isOpen(item[i + 1])) checks.push(render(item.slice(i + 1, groupEnd(item, i + 1))));
+    });
+    return found.length ? `${plainName(item[0]!)} ${found.join(" ")}` : "";
+  }).filter(Boolean);
+  return {
+    items: items.map((item) => render(item)),
+    checks: checks.sort(),
+    extras: extras.sort(),
+    tail: render(tokens.slice(end).filter((token) => token.text !== ";")),
+    autoincrement: tokens.some((token) => keyword(token, "AUTOINCREMENT")),
+  };
 }
 
 /**

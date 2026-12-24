@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { loadConfig, releaseModule, type LoadedConfig, type Release } from "./config.ts";
+import { releasePath, trackPath } from "./cleanup.ts";
 import { Scratch, sha256File } from "./files.ts";
-import { runChild } from "./runtime/node.ts";
+import { DEFAULT_TIMEOUT_MS, runChild } from "./runtime/node.ts";
 import { compareStates, readState } from "./sqlite/inspect.ts";
 import { synthesizeRows, type SynthesisResult } from "./synthesize.ts";
 
@@ -97,16 +98,25 @@ export async function captureFixtures(options: FixtureOptions): Promise<FixtureM
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`Another capture is running in ${directory} (or one crashed: remove ${lock})`);
     throw error;
   }
+  trackPath(lock);
   try {
     return await captureLocked(loaded, directory);
   } finally {
-    rmSync(lock, { force: true });
+    releasePath(lock);
   }
 }
 
 async function captureLocked(loaded: LoadedConfig, directory: string): Promise<FixtureManifest> {
   const manifest = readManifest(directory, loaded.config.subject);
   const fixtures = [...manifest.fixtures];
+  const order = (fixture: FixtureEntry) => (fixture.kind === "synthesized" ? 2 : fixture.variant ? 1 : 0);
+  const next = (): FixtureManifest => ({
+    subject: loaded.config.subject,
+    fixtures: fixtures.sort((a, b) => a.schemaVersion - b.schemaVersion || order(a) - order(b)),
+  });
+  // Files of the fixture being captured. They only count once the manifest lists them, so a failure removes them.
+  const frozen: string[] = [];
+  const publish = (source: string, destination: string) => { freeze(source, destination); frozen.push(destination); };
   const scratch = new Scratch();
   try {
     for (const { id, release, variant } of wantedFixtures(loaded)) {
@@ -118,7 +128,7 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
       const abandon = variant === "wal-pending";
       const synthetic = variant === "synthesized";
       // A synthesized fixture starts from the empty database the release creates on first open.
-      const { result } = await runChild({ configPath: loaded.path, releaseId: release.id, modulePath: await releaseModule(loaded, release), dbPath, workDir: work, op: synthetic ? "open" : "seed", abandon });
+      const { result } = await runChild({ configPath: loaded.path, releaseId: release.id, modulePath: await releaseModule(loaded, release), dbPath, workDir: work, op: synthetic ? "open" : "seed", abandon }, loaded.config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
       if (result.status !== "ok") {
         throw new Error(`Capturing ${id} with ${release.id} failed: ${"message" in result ? result.message : result.status}`);
       }
@@ -140,17 +150,17 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
         if (!existsSync(join(work, name))) continue;
         const sidecarFile = `${id}.sidecar.${name}`;
         if (existsSync(join(directory, sidecarFile))) throw new Error(`${sidecarFile} exists but is not in the manifest; refusing to overwrite it`);
-        freeze(join(work, name), join(directory, sidecarFile));
+        publish(join(work, name), join(directory, sidecarFile));
         sidecars.push({ name, file: sidecarFile, sha256: sha256File(join(directory, sidecarFile)) });
       }
       let wal: FixtureEntry["wal"];
       if (abandon) {
         const walFile = `${id}.wal`;
         if (existsSync(join(directory, walFile))) throw new Error(`${walFile} exists but is not in the manifest; refusing to overwrite it`);
-        freeze(`${dbPath}-wal`, join(directory, walFile));
+        publish(`${dbPath}-wal`, join(directory, walFile));
         wal = { file: walFile, sha256: sha256File(join(directory, walFile)) };
       }
-      freeze(dbPath, join(directory, file));
+      publish(dbPath, join(directory, file));
       fixtures.push({
         id, release: release.id, schemaVersion: release.schemaVersion, file,
         sha256: sha256File(join(directory, file)), kind: synthetic ? "synthesized" : "seeded",
@@ -160,19 +170,17 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
         ...(sidecars.length ? { sidecars } : {}),
         sqliteVersion: process.versions.sqlite ?? "unknown", createdAt: new Date().toISOString(),
       });
+      // After each fixture, so one that fails later does not undo the ones before it.
+      const temporary = join(directory, `manifest.json.partial-${process.pid}`);
+      writeFileSync(temporary, `${JSON.stringify(next(), null, 2)}\n`);
+      renameSync(temporary, join(directory, "manifest.json"));
+      frozen.length = 0;
     }
   } finally {
+    for (const path of frozen) rmSync(path, { force: true });
     scratch.dispose();
   }
-  const order = (fixture: FixtureEntry) => (fixture.kind === "synthesized" ? 2 : fixture.variant ? 1 : 0);
-  fixtures.sort((a, b) => a.schemaVersion - b.schemaVersion || order(a) - order(b));
-  const next: FixtureManifest = { subject: loaded.config.subject, fixtures };
-  if (JSON.stringify(next.fixtures) !== JSON.stringify(manifest.fixtures)) {
-    const temporary = join(directory, `manifest.json.partial-${process.pid}`);
-    writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`);
-    renameSync(temporary, join(directory, "manifest.json"));
-  }
-  return next;
+  return next();
 }
 
 /** Publishes a copy at `destination` without ever replacing an existing file. */
@@ -191,9 +199,14 @@ function freeze(source: string, destination: string): void {
 
 /** Puts a fixture's database and sidecars into an empty directory. */
 export function installFixture(fixturesDir: string, fixture: FixtureEntry, directory: string, database: string): void {
-  copyFileSync(join(fixturesDir, fixture.file), join(directory, database));
-  if (fixture.wal) copyFileSync(join(fixturesDir, fixture.wal.file), join(directory, `${database}-wal`));
-  for (const sidecar of fixture.sidecars ?? []) copyFileSync(join(fixturesDir, sidecar.file), join(directory, sidecar.name));
+  // Fixtures may be read-only on disk; the working copy never is.
+  const copy = (file: string, name: string) => {
+    copyFileSync(join(fixturesDir, file), join(directory, name));
+    chmodSync(join(directory, name), statSync(join(fixturesDir, file)).mode & 0o777 | 0o600);
+  };
+  copy(fixture.file, database);
+  if (fixture.wal) copy(fixture.wal.file, `${database}-wal`);
+  for (const sidecar of fixture.sidecars ?? []) copy(sidecar.file, sidecar.name);
 }
 
 /** Fold any WAL content into the main file so the fixture is one self-contained file. */

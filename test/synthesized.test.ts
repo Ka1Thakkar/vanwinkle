@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, describe, it } from "node:test";
 import { captureFixtures, check, verifyFixtures } from "../src/index.ts";
-import { synthesizeRows } from "../src/synthesize.ts";
+import { hintsFor, synthesizeRows } from "../src/synthesize.ts";
 
 const config = (name: string) => join(import.meta.dirname, `subject/configs/${name}.config.ts`);
 const scratch: string[] = [];
@@ -13,6 +13,15 @@ after(() => { for (const directory of scratch) rmSync(directory, { recursive: tr
 const fresh = () => { const d = mkdtempSync(join(tmpdir(), "vanwinkle-synth-")); scratch.push(d); return d; };
 
 describe("synthesized rows", () => {
+  it("reads constraint lists quickly, whatever is in them", () => {
+    const check = (condition: string) => hintsFor([`CREATE TABLE t (c TEXT CHECK (${condition}))`], "c");
+    const many = Array.from({ length: 40 }, (_, i) => 1000 + i * 100);
+    assert.deepEqual(check(`c IN (${many.join(", ")}, NULL)`), many);
+    assert.deepEqual(check("c IN ('it''s', 'a, b', -2.5, null)"), ["it's", "a, b", -2.5]);
+    assert.deepEqual(check("c IN (SELECT x FROM y)"), []);
+    assert.deepEqual(check("c GLOB '[*'"), []);
+  });
+
   it("follow enums, formats and 'exactly one of' rules in CHECKs and insert triggers", () => {
     const path = join(fresh(), "h.sqlite");
     const db = new DatabaseSync(path);

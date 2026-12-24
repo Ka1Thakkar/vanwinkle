@@ -10,17 +10,21 @@
  * - each mutating `node:fs` call on a path inside the work directory (sync,
  *   callback and promise forms), and writes, syncs and truncates through
  *   descriptors and file handles opened there; a write stream gets one point
- *   when it opens
+ *   when it opens, and `backup()` one when it starts
  * - each close of a database connection
+ *
+ * Patches only reach the thread they are made in, so `runtime/threads.ts`
+ * loads this in every worker thread too, with one counter for all of them.
  *
  * In "record" mode the events are collected. In "kill" mode the process
  * SIGKILLs itself just before event N, leaving the files exactly as a crash
  * would.
  */
 import fs from "node:fs";
-import { resolve, sep } from "node:path";
+import { basename, resolve, sep } from "node:path";
 import sqlite from "node:sqlite";
-import { syncBuiltinESMExports } from "node:module";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
+import { fileURLToPath } from "node:url";
 import { pragmaWrite, splitStatements, statementLabel } from "../sqlite/sql.ts";
 
 export interface CrashEvent {
@@ -29,6 +33,14 @@ export interface CrashEvent {
   readonly label: string;
   /** True when an explicit transaction was open, so a crash here should roll back. */
   readonly inTransaction: boolean;
+  /** File names in the label, so they can be hidden for private subjects. */
+  readonly files?: readonly string[];
+}
+
+/** For events from several threads: one shared counter, and a listener for each event. */
+export interface EventSink {
+  readonly counter: Int32Array;
+  readonly onEvent?: (event: CrashEvent) => void;
 }
 
 export type CrashMode = { readonly mode: "record" } | { readonly mode: "kill"; readonly at: number };
@@ -53,30 +65,46 @@ export function installCrashInstrumentation(
   workDir: string,
   mode: CrashMode,
   onKill: (event: CrashEvent) => void,
+  sink: EventSink = { counter: new Int32Array(new SharedArrayBuffer(4)) },
 ): () => CrashEvent[] {
   // Both spellings: on macOS the temp dir is a symlink (/var → /private/var), and
   // SQLite reports the resolved path while app code uses the one it was given.
   const roots = [...new Set([resolve(workDir), fs.realpathSync(workDir)])].map((root) => root + sep);
-  const root = roots[0]!;
+  const absolute = (path: unknown): string | undefined => {
+    if (path instanceof URL) return path.protocol === "file:" ? fileURLToPath(path) : undefined;
+    return typeof path === "string" || Buffer.isBuffer(path) ? resolve(String(path)) : undefined;
+  };
+  const rootOf = (path: string) => roots.find((candidate) => path.startsWith(candidate));
   const inside = (path: unknown) => {
-    if (typeof path !== "string" && !(path instanceof URL) && !Buffer.isBuffer(path)) return false;
-    const text = resolve(path instanceof URL ? path.pathname : String(path));
-    return roots.some((candidate) => text.startsWith(candidate));
+    const text = absolute(path);
+    return text !== undefined && rootOf(text) !== undefined;
+  };
+  /** The path inside the work directory, or only the file name for a path outside it. */
+  const relative = (path: unknown) => {
+    const text = absolute(path);
+    if (text === undefined) return "(descriptor)";
+    const root = rootOf(text);
+    return stableLabel(root ? text.slice(root.length - 1) : `(outside)/${basename(text)}`);
   };
   const events: CrashEvent[] = [];
   let paused = 0;
 
-  function event(kind: CrashEvent["kind"], rawLabel: string, inTransaction: boolean): void {
+  function event(kind: CrashEvent["kind"], rawLabel: string, inTransaction: boolean, files?: readonly string[]): void {
     if (paused) return;
     const label = stableLabel(rawLabel);
-    const next: CrashEvent = { index: events.length, kind, label, inTransaction };
+    const next: CrashEvent = { index: Atomics.add(sink.counter, 0, 1), kind, label, inTransaction, ...(files ? { files } : {}) };
     if (mode.mode === "kill" && next.index === mode.at) {
       paused++;
       onKill(next);
       process.kill(process.pid, "SIGKILL");
     }
     events.push(next);
+    sink.onEvent?.(next);
   }
+  const fileEvent = (name: string, paths: readonly unknown[], after = "") => {
+    const files = paths.map(relative);
+    event("fs", `${name} ${files.join(" → ")}${after}`, false, files);
+  };
 
   // node:fs: patch the shared module objects (fs and fs.promises), then sync
   // the ESM named exports. The event fires when the call starts, before the
@@ -84,7 +112,11 @@ export function installCrashInstrumentation(
   const fsAny = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
   const promises = fs.promises as unknown as Record<string, (...args: unknown[]) => unknown>;
   const twoPaths = new Set(["rename", "copyFile", "cp", "symlink", "link"]);
-  const relative = (path: unknown) => String(path instanceof URL ? path.pathname : path).slice(root.length - 1);
+  // Descriptors and file handles opened for writing here: writes through them count too.
+  const descriptors = new Set<number>();
+  const handles = new WeakSet<object>();
+  const opened = (target: unknown) =>
+    typeof target === "number" ? descriptors.has(target) : typeof target === "object" && target !== null && handles.has(target);
   const opensForWrite = (flags: unknown) =>
     typeof flags === "number" ? (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) !== 0 : /[wa+]/.test(String(flags ?? "r"));
   function wrap(target: Record<string, (...args: unknown[]) => unknown>, name: string, base: string, prefix: string): void {
@@ -92,7 +124,8 @@ export function installCrashInstrumentation(
     if (typeof real !== "function") return;
     target[name] = function (this: unknown, ...args: unknown[]) {
       const touched = args.slice(0, twoPaths.has(base) ? 2 : 1);
-      if (touched.some(inside)) event("fs", `${prefix}${base} ${touched.map(relative).join(" → ")}`, false);
+      if (touched.some(inside)) fileEvent(`${prefix}${base}`, touched);
+      else if (opened(touched[0])) event("fs", `${prefix}${base} (descriptor)`, false);
       return real.apply(this, args);
     };
   }
@@ -101,12 +134,10 @@ export function installCrashInstrumentation(
     wrap(fsAny, base, base, "fs.");
     wrap(promises, base, base, "fs.promises.");
   }
-  // Opening for write; writes through descriptors opened here count too.
-  const descriptors = new Set<number>();
   const realOpenSync = fs.openSync;
   fsAny.openSync = function (this: unknown, ...args: unknown[]) {
     const tracked = opensForWrite(args[1]) && inside(args[0]);
-    if (tracked) event("fs", `fs.open ${relative(args[0])} ${String(args[1])}`, false);
+    if (tracked) fileEvent("fs.open", [args[0]], ` ${String(args[1])}`);
     const fd = (realOpenSync as (...a: unknown[]) => number).apply(this, args);
     if (tracked) descriptors.add(fd);
     return fd;
@@ -135,7 +166,7 @@ export function installCrashInstrumentation(
     const callback = args.at(-1);
     const flags = typeof args[1] === "function" ? undefined : args[1];
     const tracked = opensForWrite(flags) && inside(args[0]);
-    if (tracked) event("fs", `fs.open ${relative(args[0])} ${String(flags)}`, false);
+    if (tracked) fileEvent("fs.open", [args[0]], ` ${String(flags)}`);
     if (tracked && typeof callback === "function") {
       args[args.length - 1] = (error: unknown, fd: number) => {
         if (!error) descriptors.add(fd);
@@ -148,10 +179,11 @@ export function installCrashInstrumentation(
   const realPromisesOpen = promises.open!;
   promises.open = async function (this: unknown, ...args: unknown[]) {
     const tracked = opensForWrite(args[1]) && inside(args[0]);
-    if (tracked) event("fs", `fs.promises.open ${relative(args[0])} ${String(args[1])}`, false);
+    if (tracked) fileEvent("fs.promises.open", [args[0]], ` ${String(args[1])}`);
     const handle = (await realPromisesOpen.apply(this, args)) as Record<string, (...a: unknown[]) => unknown>;
     if (tracked) {
-      for (const method of ["write", "writev", "writeFile", "appendFile", "truncate", "sync", "datasync"]) {
+      handles.add(handle);
+      for (const method of ["write", "writev", "writeFile", "appendFile", "truncate", "sync", "datasync", "createWriteStream"]) {
         const real = handle[method];
         if (typeof real !== "function") continue;
         handle[method] = function (this: unknown, ...methodArgs: unknown[]) {
@@ -165,9 +197,21 @@ export function installCrashInstrumentation(
   // Coarse: one point when a write stream opens, not per write.
   const realCreateWriteStream = fsAny.createWriteStream!;
   fsAny.createWriteStream = function (this: unknown, ...args: unknown[]) {
-    if (inside(args[0])) event("fs", `fs.createWriteStream ${relative(args[0])}`, false);
+    if (inside(args[0])) fileEvent("fs.createWriteStream", [args[0]]);
     return realCreateWriteStream.apply(this, args);
   };
+  const realBackup = sqlite.backup as (...args: unknown[]) => Promise<number>;
+  (sqlite as { backup: unknown }).backup = function (this: unknown, ...args: unknown[]) {
+    if (inside(args[1])) fileEvent("sqlite.backup", [args[1]]);
+    return realBackup.apply(this, args);
+  };
+  const facade = new URL("./sqlite.ts", import.meta.url).href;
+  registerHooks({
+    resolve: (specifier, context, next) =>
+      specifier === "node:sqlite" && context.parentURL !== facade && context.conditions.includes("import")
+        ? { url: facade, format: "module-typescript", shortCircuit: true }
+        : next(specifier, context),
+  });
   syncBuiltinESMExports();
 
   // node:sqlite: patch prototypes (swapping the exported class does not reach importers).
@@ -178,6 +222,11 @@ export function installCrashInstrumentation(
   /** What compiling a statement reported: whether it writes, and a label. */
   const writes = new WeakMap<object, string | null>();
   let compiling: string[] | null = null;
+  /** The app's own authorizers: SQLite holds one per connection, so ours asks theirs. */
+  type Authorizer = (...args: [number, string | null, string | null, string | null, string | null]) => number;
+  const authorizers = new WeakMap<object, Authorizer>();
+  let probing = false;
+  const realSetAuthorizer = database.setAuthorizer!;
 
   function arm(db: sqlite.DatabaseSync): boolean {
     let tracked = armed.get(db);
@@ -187,13 +236,15 @@ export function installCrashInstrumentation(
     tracked = location !== null && location !== "" && inside(location);
     armed.set(db, tracked);
     if (tracked) {
-      db.setAuthorizer((action: number, first: string | null, second: string | null) => {
+      const authorizer: Authorizer = (action, first, second, ...rest) => {
         // PRAGMA reports (name, value): only a pragma with a value writes.
         const name = action === 19 && second === null ? undefined : ACTIONS[action];
-        const subject = action === 26 ? second : first; // ALTER TABLE reports (schema, table)
+        // ALTER TABLE reports (schema, table), ATTACH a file path that would differ on every run.
+        const subject = action === 26 ? second : action === 24 ? null : first;
         if (name && compiling) compiling.push(`${name}${subject ? ` ${subject}` : ""}`);
-        return sqlite.constants.SQLITE_OK;
-      });
+        return probing ? sqlite.constants.SQLITE_OK : authorizers.get(db)?.(action, first, second, ...rest) ?? sqlite.constants.SQLITE_OK;
+      };
+      realSetAuthorizer.call(db, authorizer);
     }
     return tracked;
   }
@@ -204,11 +255,13 @@ export function installCrashInstrumentation(
     if (pragma !== undefined) return pragma; // never compile a pragma early: some act at compile time
     const seen: string[] = [];
     compiling = seen;
+    probing = true;
     try {
       realPrepare.call(db, sql);
     } catch {
       return statementLabel(sql); // let the real run report the error; count it as a write
     } finally {
+      probing = false;
       compiling = null;
     }
     return labelOf(seen);
@@ -261,10 +314,60 @@ export function installCrashInstrumentation(
       try { return real.apply(this, args); } finally { paused--; }
     };
   }
-  const realClose = database.close!;
-  database.close = function (this: sqlite.DatabaseSync, ...args: unknown[]) {
+  // Tag stores compile and run their statements natively.
+  const stores = new WeakMap<object, sqlite.DatabaseSync>();
+  const realCreateTagStore = database.createTagStore;
+  if (realCreateTagStore) {
+    let patched = false;
+    database.createTagStore = function (this: sqlite.DatabaseSync, ...args: unknown[]) {
+      const store = realCreateTagStore.apply(this, args) as object;
+      stores.set(store, this);
+      if (!patched) {
+        patched = true;
+        const prototype = Object.getPrototypeOf(store) as Record<string, (...args: unknown[]) => unknown>;
+        for (const method of ["run", "get", "all", "iterate"]) {
+          const real = prototype[method]!;
+          prototype[method] = function (this: object, ...values: unknown[]) {
+            const db = stores.get(this);
+            if (!db || paused || !arm(db) || !Array.isArray(values[0])) return real.apply(this, values);
+            const label = classify(db, (values[0] as string[]).join("?"));
+            if (label !== null) event("run", `run ${label}`, db.isTransaction);
+            paused++;
+            try { return real.apply(this, values); } finally { paused--; }
+          };
+        }
+      }
+      return store;
+    };
+  }
+  const realApplyChangeset = database.applyChangeset!;
+  database.applyChangeset = function (this: sqlite.DatabaseSync, ...args: unknown[]) {
+    if (arm(this)) event("sql", "apply changeset", this.isTransaction);
+    paused++;
+    try { return realApplyChangeset.apply(this, args); } finally { paused--; }
+  };
+  database.setAuthorizer = function (this: sqlite.DatabaseSync, ...args: unknown[]) {
+    if (!arm(this)) return realSetAuthorizer.apply(this, args);
+    if (args[0] === null) authorizers.delete(this);
+    else if (typeof args[0] === "function") authorizers.set(this, args[0] as Authorizer);
+    else return realSetAuthorizer.apply(this, args); // throws as usual
+    return undefined;
+  };
+  // Closing drops the authorizer and `open()` starts without one, so arm the connection again.
+  const symbols = database as unknown as Record<symbol, (...args: unknown[]) => unknown>;
+  const closing = (real: (...args: unknown[]) => unknown) => function (this: sqlite.DatabaseSync, ...args: unknown[]) {
     if (armed.get(this)) event("close", "close database", false);
-    return realClose.apply(this, args);
+    armed.delete(this);
+    authorizers.delete(this);
+    return real.apply(this, args);
+  };
+  database.close = closing(database.close!);
+  if (symbols[Symbol.dispose]) symbols[Symbol.dispose] = closing(symbols[Symbol.dispose]!);
+  const realOpenDatabase = database.open!;
+  database.open = function (this: sqlite.DatabaseSync, ...args: unknown[]) {
+    const out = realOpenDatabase.apply(this, args);
+    armed.delete(this);
+    return out;
   };
 
   return () => events;

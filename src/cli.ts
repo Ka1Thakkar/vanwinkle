@@ -47,7 +47,17 @@ if (!["tty", "json", "junit"].includes(values.format)) {
   process.stderr.write(`vanwinkle: unknown format ${values.format}: use tty, json or junit\n`);
   process.exit(2);
 }
-const common = { configPath, fixturesDir: values.fixtures };
+/** An option that must be a whole number above 0, so a typo cannot quietly turn a check off. */
+function count(name: "jobs"): number | undefined {
+  const text = values[name];
+  if (text === undefined) return undefined;
+  if (!/^[1-9]\d*$/.test(text)) {
+    process.stderr.write(`vanwinkle: --${name} must be a whole number above 0, got "${text}"\n`);
+    process.exit(2);
+  }
+  return Number(text);
+}
+const common = { configPath, fixturesDir: values.fixtures, jobs: count("jobs") };
 
 async function main(): Promise<number> {
   const [command, sub] = positionals;
@@ -89,7 +99,7 @@ async function main(): Promise<number> {
     const checks = values.checks?.split(",").map((name) => name.trim()) as CheckName[] | undefined;
     const unknown = checks?.filter((name) => !(CHECKS as readonly string[]).includes(name)) ?? [];
     if (unknown.length) throw new Error(`Unknown checks: ${unknown.join(", ")}`);
-    const report = await check({ ...common, checks, jobs: values.jobs ? Number(values.jobs) : undefined });
+    const report = await check({ ...common, checks });
     if (values.format === "json") console.log(JSON.stringify(jsonReport(report, { strict: values.strict }), null, 2));
     else if (values.format === "junit") process.stdout.write(formatJUnit(report, { strict: values.strict }));
     else console.log(formatReport(report, { color: process.stdout.isTTY }));
@@ -100,7 +110,7 @@ async function main(): Promise<number> {
     if (!sub) throw new Error("explain needs a finding id, as printed after repro: in a check report");
     const only = parseFindingId(sub);
     const keep = mkdtempSync(join(tmpdir(), "vanwinkle-explain-"));
-    const report = await check({ ...common, only, keep, keepPrivate: values["keep-private"], jobs: values.jobs ? Number(values.jobs) : undefined });
+    const report = await check({ ...common, only, keep, keepPrivate: values["keep-private"] });
     if (!report.kept) rmSync(keep, { recursive: true, force: true });
     const reproduced = report.findings.filter((finding) => finding.id === sub);
     if (values.format === "json") console.log(JSON.stringify({ ...jsonReport(report), reproduced: reproduced.length > 0 }, null, 2));

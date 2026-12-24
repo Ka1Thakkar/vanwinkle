@@ -1,4 +1,4 @@
-import type { CheckName, CheckReport, ReportedFinding } from "./check.ts";
+import { PER_FIXTURE, type CheckName, type CheckReport, type ReportedFinding } from "./check.ts";
 
 interface Group {
   readonly finding: ReportedFinding;
@@ -41,8 +41,8 @@ export function formatReport(report: CheckReport, options: { readonly color?: bo
   }
   const fails = report.findings.filter((f) => f.severity === "fail").length;
   const warns = report.findings.length - fails;
-  lines.push(groups.length ? "" : paint(32, "✓ every check passed"));
-  lines.push(`${fails} failures, ${warns} warnings`);
+  lines.push(groups.length ? "" : report.untested.length ? paint(33, "! no failures, but some checks could not run") : paint(32, "✓ every check passed"));
+  lines.push(`${fails} failures, ${warns} warnings${report.untested.length ? `, ${report.untested.length} checks not run` : ""}`);
   return lines.join("\n");
 }
 
@@ -58,8 +58,6 @@ export function jsonReport(report: CheckReport, options: { readonly strict?: boo
   };
 }
 
-/** Checks that run once per fixture; the others report on the target or on releases. */
-const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash"];
 const WHOLE_RUN: Partial<Record<CheckName, string>> = { retreat: "target", "same-version": "all releases" };
 
 /**
@@ -103,7 +101,9 @@ export function formatJUnit(report: CheckReport, options: { readonly strict?: bo
     for (const testCase of members) {
       const open = `    <testcase classname="vanwinkle.${xml(suite)}" name="${xml(testCase.name)}"`;
       if (!testCase.findings.length) {
-        lines.push(`${open} />`);
+        lines.push(skipped(report, suite, testCase.name)
+          ? `${open}>\n      <skipped message="could not run: no upgraded database to test" />\n    </testcase>`
+          : `${open} />`);
         continue;
       }
       lines.push(`${open}>`);
@@ -124,6 +124,12 @@ export function formatJUnit(report: CheckReport, options: { readonly strict?: bo
   }
   lines.push("</testsuites>");
   return `${lines.join("\n")}\n`;
+}
+
+/** Whether a check had nothing to run on, because an upgrade failed before it. */
+export function skipped(report: CheckReport, check: string, fixture: string): boolean {
+  const name = check === "retreat" ? "target" : fixture;
+  return report.untested.some((entry) => entry.check === check && entry.fixture === name);
 }
 
 function xml(text: string): string {

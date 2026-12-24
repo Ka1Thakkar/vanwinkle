@@ -1,4 +1,5 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { tokenize } from "./sqlite/sql.ts";
 
 /**
  * Fills a database that a release just created with rows built from its
@@ -137,13 +138,29 @@ function literal(text: string): SQLInputValue {
   return text.includes(".") ? Number(text) : Number.isSafeInteger(Number(text)) ? Number(text) : BigInt(text);
 }
 
-/** Seven distinct strings matching a GLOB pattern (classes like [0-9a-f], `?`, `*`). */
+/** The values of an `IN (...)` list, without NULL. Empty when anything in it is not a literal. */
+function listValues(list: string): SQLInputValue[] {
+  const values: SQLInputValue[] = [];
+  const tokens = tokenize(list);
+  for (let i = 0; i < tokens.length; i++) {
+    const sign = tokens[i]!.text === "-" ? tokens[i++]!.text : "";
+    const token = tokens[i];
+    if (!token || (tokens[i + 1] && tokens[i + 1]!.text !== ",")) return [];
+    if (token.kind === "string" || (token.kind === "number" && /^\d+(\.\d+)?$/.test(token.text))) values.push(literal(sign + token.text));
+    else if (token.text.toUpperCase() !== "NULL") return [];
+    i++; // the comma
+  }
+  return values;
+}
+
+/** Seven distinct strings matching a GLOB pattern (classes like [0-9a-f], `?`, `*`). None for a class that never closes. */
 function globValues(pattern: string): string[] {
   const parts: string[][] = [];
   for (let i = 0; i < pattern.length; i++) {
     const char = pattern[i]!;
     if (char === "[") {
       const end = pattern.indexOf("]", i + 2);
+      if (end < 0) return [];
       const body = pattern.slice(i + 1, end);
       const set: string[] = [];
       for (let j = 0; j < body.length; j++) {
@@ -177,8 +194,8 @@ export function hintsFor(sources: readonly string[], column: string): SQLInputVa
   const name = String.raw`(?:\bNEW\.)?(?:"${escape(column)}"|\b${escape(column)}\b)`;
   const values: SQLInputValue[] = [];
   for (const sql of sources) {
-    for (const match of sql.matchAll(new RegExp(String.raw`(?<!NOT\s)${name}\s+IN\s*\(((?:\s*(?:${LITERAL})\s*,?)+)\)`, "gi"))) {
-      values.push(...[...match[1]!.matchAll(new RegExp(LITERAL, "g"))].map((item) => literal(item[0])));
+    for (const match of sql.matchAll(new RegExp(String.raw`(?<!NOT\s)${name}\s+IN\s*\(((?:'[^']*'|[^'()])*)\)`, "gi"))) {
+      values.push(...listValues(match[1]!));
     }
     for (const match of sql.matchAll(new RegExp(String.raw`${name}\s*==?\s*(${LITERAL})`, "gi"))) values.push(literal(match[1]!));
     const length = String.raw`length\(\s*(?:trim\(\s*)?${name}\s*\)?\s*\)`;

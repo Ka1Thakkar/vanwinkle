@@ -9,6 +9,10 @@ export interface DatabaseState {
   readonly tables: Readonly<Record<string, TableInfo>>;
   readonly integrity: string;
   readonly foreignKeyViolations: number;
+  /** AUTOINCREMENT counters by table: the highest id ever handed out. */
+  readonly sequences: Readonly<Record<string, bigint>>;
+  /** What could not be fully checked because it needs a function or collation the app registers. */
+  readonly unchecked: readonly string[];
 }
 
 export interface ObjectInfo {
@@ -23,13 +27,12 @@ export interface ObjectInfo {
 export interface TableInfo {
   readonly columns: readonly string[];
   readonly rows: number;
-  /** Per-column digests, so callers can compare any subset of columns. */
-  readonly rowKeys: readonly string[];
+  /** Serialised values per column, so callers can compare any subset of columns. */
   readonly cells: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface CompareOptions {
-  /** `exact` (default) compares normalised SQL text; `structural` compares columns, indexes, keys. */
+  /** `exact` (default) compares normalised SQL text; `structural` compares columns, indexes, keys, uniqueness and CHECKs. */
   readonly schema?: "exact" | "structural" | false;
   readonly data?: boolean;
   readonly volatile?: readonly string[];
@@ -45,10 +48,9 @@ export interface CompareOptions {
 }
 
 export { normalizeSql } from "./sql.ts";
-import { normalizeSql } from "./sql.ts";
+import { definitions, normalizeSql } from "./sql.ts";
 
 const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
-
 
 function serialize(value: unknown): string {
   if (value === null) return "n";
@@ -64,51 +66,100 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex").sl
 /**
  * Reads a database's schema and data. Read-only by default. Pass
  * `readOnly: false` only for a private copy, so SQLite can roll back a hot journal.
+ *
+ * A schema may use functions the app registers (an index on `norm(body)`).
+ * They get stand-ins here, enough to read every table; what depends on their
+ * results is listed in `unchecked`.
  */
 export function readState(path: string, options: { readonly readOnly?: boolean } = {}): DatabaseState {
-  const db = new DatabaseSync(path, { readOnly: options.readOnly ?? true });
-  try {
-    const one = (sql: string) => db.prepare(sql).get() as Record<string, unknown>;
-    const pragmas = {
-      userVersion: Number(one("PRAGMA user_version").user_version),
-      applicationId: Number(one("PRAGMA application_id").application_id),
-    };
-    const rows = db.prepare(
-      "SELECT type, name, tbl_name AS tbl, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
-    ).all() as { type: string; name: string; tbl: string; sql: string | null }[];
-    const objects: Record<string, ObjectInfo> = {};
-    const tables: Record<string, TableInfo> = {};
-    for (const row of rows) {
-      objects[`${row.type} ${row.name}`] = {
-        type: row.type,
-        name: row.name,
-        table: row.tbl,
-        sql: normalizeSql(row.sql),
-        structure: structureOf(db, row.type, row.name, row.sql),
-      };
-      if (row.type === "table" && !/^CREATE VIRTUAL/i.test(row.sql ?? "")) tables[row.name] = readTable(db, row.name);
+  const functions: string[] = [];
+  for (;;) {
+    const db = new DatabaseSync(path, { readOnly: options.readOnly ?? true });
+    try {
+      registerStandIns(db, functions);
+      return readOpen(db, functions);
+    } catch (error) {
+      const missing = missingFunction(error);
+      if (!missing || functions.includes(missing)) throw error;
+      functions.push(missing);
+    } finally {
+      db.close();
     }
-    const integrity = (db.prepare("PRAGMA integrity_check").all() as { integrity_check: string }[])
-      .map((r) => r.integrity_check).join("; ");
-    const foreignKeyViolations = db.prepare("PRAGMA foreign_key_check").all().length;
-    return { pragmas, objects, tables, integrity, foreignKeyViolations };
-  } finally {
-    db.close();
   }
+}
+
+export const missingFunction = (error: unknown) =>
+  /(?:unknown function|no such function): (\w+)/.exec((error as Error).message)?.[1];
+
+/** Functions that return NULL, so a schema that names them can be read. */
+export function registerStandIns(db: DatabaseSync, functions: readonly string[]): void {
+  for (const name of functions) db.function(name, { varargs: true, deterministic: true }, () => null);
+}
+
+function readOpen(db: DatabaseSync, functions: readonly string[]): DatabaseState {
+  const unchecked = functions.map((name) => `function ${name}()`);
+  /** Runs a check that needs every collation the schema names; undefined when the app's own is missing. */
+  const withCollations = <T>(read: () => T): T | undefined => {
+    try {
+      return read();
+    } catch (error) {
+      const missing = /no such collation sequence: (\S+)/.exec((error as Error).message)?.[1];
+      if (!missing) throw error;
+      if (!unchecked.includes(`collation ${missing}`)) unchecked.push(`collation ${missing}`);
+      return undefined;
+    }
+  };
+  const one = (sql: string) => db.prepare(sql).get() as Record<string, unknown>;
+  const pragmas = {
+    userVersion: Number(one("PRAGMA user_version").user_version),
+    applicationId: Number(one("PRAGMA application_id").application_id),
+  };
+  const rows = db.prepare(
+    "SELECT type, name, tbl_name AS tbl, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY type, name",
+  ).all() as { type: string; name: string; tbl: string; sql: string | null }[];
+  const objects: Record<string, ObjectInfo> = {};
+  const tables: Record<string, TableInfo> = {};
+  for (const row of rows) {
+    objects[`${row.type} ${row.name}`] = {
+      type: row.type,
+      name: row.name,
+      table: row.tbl,
+      sql: normalizeSql(row.sql),
+      structure: structureOf(db, row.type, row.name, row.sql),
+    };
+    if (row.type === "table" && !/^CREATE VIRTUAL/i.test(row.sql ?? "")) tables[row.name] = readTable(db, row.name);
+  }
+  // quick_check skips comparing index content with the table, which a stand-in function would fail.
+  const pragma = functions.length ? "quick_check" : "integrity_check";
+  const integrity = withCollations(() => (db.prepare(`PRAGMA ${pragma}`).all() as Record<string, string>[]).map((r) => r[pragma]).join("; ")) ?? "ok";
+  const foreignKeyViolations = withCollations(() => db.prepare("PRAGMA foreign_key_check").all().length) ?? 0;
+  const sequences: Record<string, bigint> = {};
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_sequence'").get()) {
+    const statement = db.prepare("SELECT name, max(seq) AS seq FROM sqlite_sequence GROUP BY name");
+    statement.setReadBigInts(true);
+    for (const { name, seq } of statement.all() as { name: string; seq: bigint | null }[]) sequences[name] = BigInt(seq ?? 0);
+  }
+  return { pragmas, objects, tables, integrity, foreignKeyViolations, sequences, unchecked };
 }
 
 function structureOf(db: DatabaseSync, type: string, name: string, sql: string | null): string {
   if (type === "table") {
     const columns = db.prepare(`SELECT name, type, "notnull" AS nn, dflt_value AS dflt, pk, hidden FROM pragma_table_xinfo(?) ORDER BY cid`).all(name);
     const keys = db.prepare(`SELECT "table" AS ref, "from" AS col, "to" AS target, on_update, on_delete FROM pragma_foreign_key_list(?) ORDER BY id, seq`).all(name);
-    const checks = /\bCHECK\b/i.test(sql ?? "") ? "has-check" : "";
-    return JSON.stringify({ columns, keys, checks });
+    // Constraint indexes have no SQL of their own, so UNIQUE and the primary key's order only show here.
+    const unique = (db.prepare("SELECT name, origin FROM pragma_index_list(?) WHERE origin IN ('u', 'pk')").all(name) as { name: string; origin: string }[])
+      .map((index) => JSON.stringify([index.origin, db.prepare("SELECT name, desc, coll FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno").all(index.name)]))
+      .sort();
+    const options = db.prepare("SELECT wr, strict FROM pragma_table_list WHERE schema = 'main' AND name = ?").get(name);
+    const { checks, extras, autoincrement } = definitions(sql);
+    return JSON.stringify({ columns, keys, unique, options, checks, extras, autoincrement });
   }
   if (type === "index") {
-    const columns = db.prepare("SELECT name, desc, coll, key FROM pragma_index_xinfo(?) ORDER BY seqno").all(name);
-    const where = /\bWHERE\b(.*)$/is.exec(sql ?? "")?.[1];
+    const { items, tail } = definitions(sql);
+    const columns = (db.prepare("SELECT seqno, name, desc, coll, key FROM pragma_index_xinfo(?) ORDER BY seqno").all(name) as { seqno: number; name: string | null; key: number }[])
+      .map((column) => ({ ...column, expression: column.key && column.name === null ? items[column.seqno] : undefined }));
     const unique = /^CREATE\s+UNIQUE/i.test(sql ?? "");
-    return JSON.stringify({ columns, unique, where: normalizeSql(where ?? null) });
+    return JSON.stringify({ columns, unique, where: tail });
   }
   return normalizeSql(sql) ?? "";
 }
@@ -116,20 +167,16 @@ function structureOf(db: DatabaseSync, type: string, name: string, sql: string |
 function readTable(db: DatabaseSync, table: string): TableInfo {
   const columns = (db.prepare("SELECT name FROM pragma_table_info(?) ORDER BY cid").all(table) as { name: string }[])
     .map((c) => c.name);
-  const statement = db.prepare(
-    `SELECT ${columns.map(quote).join(", ")} FROM ${quote(table)} ORDER BY ${columns.map((_, i) => i + 1).join(", ")}`,
-  );
+  const statement = db.prepare(`SELECT ${columns.map(quote).join(", ")} FROM ${quote(table)}`);
   statement.setReadBigInts(true);
   statement.setReturnArrays(true);
   const cells: Record<string, string[]> = Object.fromEntries(columns.map((c) => [c, []]));
-  const rowKeys: string[] = [];
   let count = 0;
   for (const row of statement.iterate() as Iterable<unknown[]>) {
     count++;
-    rowKeys.push(sha(row.map(serialize).join("\u0000")));
     columns.forEach((column, index) => cells[column]!.push(serialize(row[index])));
   }
-  return { columns, rows: count, rowKeys, cells };
+  return { columns, rows: count, cells };
 }
 
 /**
@@ -246,6 +293,11 @@ export function compareStates(expected: DatabaseState, actual: DatabaseState, op
         const changed = kept.filter((c) => tableDigest(a, [c]) !== tableDigest(b, [c]));
         differences.push(`${name}: values changed in ${changed.map((c) => `${name}.${c}`).join(", ") || "rows"}`);
       }
+    }
+    for (const [name, was] of Object.entries(expected.sequences)) {
+      const now = actual.sequences[name] ?? 0n;
+      if (now >= was || !actual.tables[name] || [name, "sqlite_sequence"].some((table) => matches(options.ignore, table) || matches(options.volatile, table))) continue;
+      differences.push(`${name}: its AUTOINCREMENT counter went back from ${was} to ${now}, so ids of deleted rows can be used again`);
     }
   }
   return differences;

@@ -24,7 +24,9 @@ Status: early. SQLite only, apps whose database code runs on Node (`node:sqlite`
 
 Crash points are every SQL action outside a transaction, every write the app
 makes to files next to the database, every close, and a sample of points
-inside each transaction. vanwinkle records one upgrade run, then reruns it
+inside each transaction, in worker threads too. If the upgrade changes the
+database and no write was seen (another process did it, say), the check fails
+instead of passing untested. vanwinkle records one upgrade run, then reruns it
 once per point in a fresh process that kills itself (SIGKILL) at that point.
 This tests process crashes, not power loss.
 
@@ -37,6 +39,11 @@ Files the app leaves next to the database after a crash and recovery are a
 warning (`--strict` makes warnings fail). If crashing at the same point a
 second time leaves more of them, it is a failure: on a real device they
 would keep piling up.
+
+Files listed in `sidecars` count as part of the database: losing or changing
+one fails the same checks as losing data. Work a release starts and leaves
+running is waited for after `runtime.close`, so an error in it fails the
+upgrade; after 5 seconds it is cut off with a warning.
 
 ## Usage
 
@@ -125,7 +132,8 @@ for example, a migration that moves ids through JavaScript numbers and
 rounds the large ones. The rows are valid for the schema but
 maybe not for the app, so they are labelled (`schema-N-synthesized`) and the
 manifest lists what each table got. An invariant that a fixture already
-breaks before the upgrade is a warning, not a failure, for every fixture.
+breaks before the upgrade is a warning, not a failure, for every fixture,
+unless the upgrade makes a row fail that did not before.
 
 ### Real databases
 
@@ -134,7 +142,8 @@ library, without copying them anywhere. vanwinkle copies the database and
 any journal into a temporary directory before SQLite opens anything, so
 nothing is ever written next to the source. It recovers the journal there,
 runs every check on that copy, and fails if the source changed. They are private by default: findings show counts,
-table and column names, and where a probe differs, never the values.
+table and column names, and where a probe differs, never the values. File
+names and probe keys that are not in the config or the schema become digests.
 
 ```ts
 captured: [{

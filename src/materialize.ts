@@ -86,7 +86,7 @@ export async function materialize(source: GitSource, baseDirectory: string, cach
     });
     if (result.errors.length) throw new Error(result.errors.map((e) => e.text).join("\n"));
     mkdirSync(join(cacheDirectory, "builds", key), { recursive: true });
-    if (!existsSync(output)) renameSync(join(staging, "release.mjs"), output);
+    if (!existsSync(output)) renameSync(join(staging, "release.mjs"), output); // replaces atomically if another run got there first
   } catch (error) {
     const messages = (error as { errors?: { text: string; location?: { file: string; line: number } }[] }).errors;
     const detail = messages?.length
@@ -99,6 +99,15 @@ export async function materialize(source: GitSource, baseDirectory: string, cach
   return output;
 }
 
+/** Moves a finished tree into the cache, unless another run put the same one there first. */
+function publishTree(staging: string, tree: string): void {
+  try {
+    if (!existsSync(tree)) renameSync(staging, tree);
+  } catch (error) {
+    if (!existsSync(tree)) throw error;
+  }
+}
+
 function extractTree(repo: string, commit: string, include: readonly string[], cacheDirectory: string): string {
   const suffix = include.length ? `-${createHash("sha256").update(include.join("\0")).digest("hex").slice(0, 8)}` : "";
   const tree = join(cacheDirectory, "trees", `${commit}${suffix}`);
@@ -107,7 +116,7 @@ function extractTree(repo: string, commit: string, include: readonly string[], c
   const staging = mkdtempSync(join(cacheDirectory, "trees", `.${commit.slice(0, 12)}-`));
   try {
     archiveTree(repo, commit, staging, include);
-    if (!existsSync(tree)) renameSync(staging, tree);
+    publishTree(staging, tree);
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
@@ -123,7 +132,7 @@ function patchedTree(tree: string, patches: readonly { path: string; digest: str
   try {
     cpSync(tree, staging, { recursive: true });
     for (const patch of patches) applyPatch(staging, patch.path);
-    if (!existsSync(patched)) renameSync(staging, patched);
+    publishTree(staging, patched);
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }

@@ -8,7 +8,7 @@ import crypto from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 
 export interface DeterminismOptions {
-  /** The frozen value of Date.now(). Default 2026-01-01T00:00:00Z. */
+  /** The frozen current time, in milliseconds. Default 2026-01-01T00:00:00Z. */
   readonly now?: number;
 }
 
@@ -23,6 +23,14 @@ export function installDeterminism(options: DeterminismOptions = {}): void {
   crypto.randomUUID = randomUUID;
   if (globalThis.crypto) Object.defineProperty(globalThis.crypto, "randomUUID", { value: randomUUID, configurable: true });
   syncBuiltinESMExports();
+  // Date.now(), new Date() and Date() all give the frozen time; dates built from a value are untouched.
   const now = options.now ?? Date.UTC(2026, 0, 1);
-  Date.now = () => now;
+  const RealDate = Date;
+  RealDate.now = () => now;
+  const frozen = new Proxy(RealDate, {
+    construct: (target, args, newTarget) => Reflect.construct(target, args.length ? args : [now], newTarget),
+    apply: () => new RealDate(now).toString(),
+  });
+  Object.defineProperty(RealDate.prototype, "constructor", { value: frozen, writable: true, configurable: true });
+  globalThis.Date = frozen;
 }

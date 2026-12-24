@@ -217,6 +217,19 @@ describe("releases from git history", () => {
     assert.ok(report.findings.some((f) => f.check === "preservation" && f.fixture === "schema-2" && /notes\.pinned/.test(f.message)), JSON.stringify(report.findings));
   });
 
+  it("keeps an edited migration that was restored later, whatever repository the environment names", () => {
+    const repo = join(root, "restored");
+    mkdirSync(repo);
+    git(repo, "init", "-q", "-b", "main");
+    git(repo, "config", "user.email", "test@example.invalid");
+    git(repo, "config", "user.name", "Test");
+    for (const [edit, message] of [[undefined, "schema 2"], [editMigration2, "edit"], [undefined, "restore"]] as const) commit(repo, workspace(2, "", edit), message);
+    const script = `import { discoverReleases } from ${JSON.stringify(join(import.meta.dirname, "../src/releases.ts"))};
+      console.log(JSON.stringify(discoverReleases({ sources: [{ repo: "./restored", ref: "main" }], file: ${JSON.stringify(discover.file)}, out: "restored.json" }, ${JSON.stringify(root)}).releases.map((r) => [r.role, r.subject])));`;
+    const out = execFileSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", script], { encoding: "utf8", env: { ...process.env, GIT_DIR: join(root, "a", ".git") } });
+    assert.deepEqual(JSON.parse(out), [["introduces", "schema 2"], ["last", "edit"], ["head", "restore"]]);
+  });
+
   it("flags a schema version whose introducing commit changed", () => {
     discoverReleases(discover, root);
     const a = join(root, "a");

@@ -16,6 +16,12 @@ export interface ChildJob {
 }
 
 export type ChildResult =
-  | { readonly status: "ok"; readonly probe?: unknown; readonly events?: CrashEvent[] }
+  | {
+    readonly status: "ok";
+    readonly probe?: unknown;
+    readonly events?: CrashEvent[];
+    /** Work was still running long after `runtime.close`, so it was cut off. */
+    readonly lingering?: boolean;
+  }
   | { readonly status: "refused" | "error"; readonly message: string; readonly events?: CrashEvent[] }
   | { readonly status: "killed"; readonly event: CrashEvent };

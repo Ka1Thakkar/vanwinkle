@@ -69,7 +69,9 @@ export interface Config {
   /**
    * Other files next to the database that are part of its state, such as a
    * device identity, by file name. Fixtures capture them when a release writes
-   * them, and every check starts with them in place.
+   * them, every check starts with them in place, and losing or changing one
+   * counts like losing data. If an upgrade changes one on purpose, name it in
+   * `expect.changes`.
    */
   readonly sidecars?: readonly string[];
   /** Oldest first. */
@@ -101,13 +103,13 @@ export interface Config {
   /** Databases captured from real installs, checked like fixtures. */
   readonly captured?: readonly CapturedFixture[];
   readonly schema?: {
-    /** `exact` compares normalised CREATE statements; `structural` compares columns, indexes and foreign keys. */
+    /** `exact` compares normalised CREATE statements; `structural` compares columns, indexes, keys, uniqueness and CHECKs. */
     readonly compare?: "exact" | "structural";
   };
   readonly expect?: {
     /** `table.column` or `table.*` values that legitimately differ between runs (timestamps, ids). */
     readonly volatile?: readonly string[];
-    /** Intended data changes during an upgrade: `table` or `table.column` mapped to a reason. */
+    /** Intended data changes during an upgrade: `table`, `table.column` or a sidecar's name, mapped to a reason. */
     readonly changes?: Readonly<Record<string, string>>;
   };
   readonly normalizeProbe?: (output: unknown, release: Release) => unknown;
@@ -120,8 +122,8 @@ export interface Config {
   readonly probeMatch?: "exact" | "subset";
   readonly invariants?: readonly Invariant[];
   /**
-   * Tag the UUIDs a release generates (crypto.randomUUID) and freeze
-   * Date.now() in release processes. Comparisons between runs that took
+   * Tag the UUIDs a release generates (crypto.randomUUID) and freeze Date
+   * (not SQLite's own datetime('now')) in release processes. Comparisons between runs that took
    * different routes (crash recovery, step-by-step upgrades) then treat any
    * generated id as equal to any other, and generated timestamps match. Turn
    * it on when the app generates ids or timestamps while upgrading. Fixtures
@@ -132,6 +134,8 @@ export interface Config {
   readonly discover?: DiscoverConfig;
   /** Where built releases are cached. Default `$XDG_CACHE_HOME/vanwinkle` or `~/.cache/vanwinkle`. */
   readonly cacheDir?: string;
+  /** How long one release process may run, in milliseconds, before it counts as hung. Default 60 000. */
+  readonly timeoutMs?: number;
   readonly crash?: {
     /** In-transaction crash points sampled per transaction (they should all roll back). Default 3. */
     readonly sampleInTransaction?: number;
@@ -177,6 +181,13 @@ export async function loadConfig(path: string): Promise<LoadedConfig> {
     }
     previous = release.schemaVersion;
   }
+  const whole = (name: string, value: number | undefined, least: number) => {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < least)) throw new Error(`${name} must be a whole number of at least ${least}, got ${value}`);
+  };
+  whole("timeoutMs", config.timeoutMs, 1);
+  whole("crash.maxPoints", config.crash?.maxPoints, 1);
+  whole("crash.sampleInTransaction", config.crash?.sampleInTransaction, 0);
+  whole("fixtures.walPending", config.fixtures?.walPending, 0);
   const target = config.target
     ? config.releases.find((release) => release.id === config.target)
     : config.releases.at(-1);

@@ -8,6 +8,7 @@ const report = (findings: CheckReport["findings"]): CheckReport => ({
   fixtures: ["schema-1", "schema-2"],
   checks: ["upgrade", "retreat", "crash"],
   findings,
+  untested: [],
   stats: { crashPoints: 4, distinctCrashStates: 3, releaseRuns: 20, durationMs: 1500 },
 });
 

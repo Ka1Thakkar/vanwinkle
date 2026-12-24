@@ -5,9 +5,13 @@ import { dirname } from "node:path";
  * Read-only git access. vanwinkle never checks out, fetches or writes in a
  * subject repository: everything goes through rev-parse, log, show and archive.
  */
+/** Git hooks and wrappers export these, and they would point every command at the wrong repository. */
+const environment = Object.fromEntries(Object.entries(process.env)
+  .filter(([name]) => !/^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|PREFIX|CEILING_DIRECTORIES)$/.test(name)));
+
 function git(repo: string, args: readonly string[], input?: Buffer): Buffer {
   try {
-    return execFileSync("git", ["-C", repo, ...args], { maxBuffer: 1 << 30, input, stdio: ["pipe", "pipe", "pipe"] });
+    return execFileSync("git", ["-C", repo, ...args], { maxBuffer: 1 << 30, input, env: environment, stdio: ["pipe", "pipe", "pipe"] });
   } catch (error) {
     const stderr = (error as { stderr?: Buffer }).stderr?.toString().trim();
     throw new Error(`git ${args[0]} failed in ${repo}: ${stderr || (error as Error).message}`);

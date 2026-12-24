@@ -1,7 +1,8 @@
-import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
+import { releasePath, trackedDirectory } from "./cleanup.ts";
 import type { CapturedFixture, LoadedConfig } from "./config.ts";
 import { sha256File } from "./files.ts";
 import { installFixture, type FixtureEntry } from "./fixtures.ts";
@@ -55,22 +56,31 @@ function fingerprint(path: string): string {
  */
 function copySource(path: string, directory: string, database: string): string {
   const copy = join(directory, database);
-  copyFileSync(path, copy);
-  for (const suffix of ["-wal", "-journal"]) if (hasContent(path + suffix)) copyFileSync(path + suffix, copy + suffix);
+  copyWritable(path, copy);
+  for (const suffix of ["-wal", "-journal"]) if (hasContent(path + suffix)) copyWritable(path + suffix, copy + suffix);
   return copy;
 }
 
+/** The source may be read-only; the copy never is. */
+function copyWritable(source: string, destination: string): void {
+  copyFileSync(source, destination);
+  chmodSync(destination, 0o600);
+}
+
 export function capturedSubject(loaded: LoadedConfig, captured: CapturedFixture): CapturedSubject {
-  const path = resolve(loaded.directory, captured.path);
+  const named = resolve(loaded.directory, captured.path);
+  // SQLite keeps the WAL and journal next to the real file, not next to a link to it.
+  const path = existsSync(named) ? realpathSync(named) : named;
   const problems: string[] = [];
   const release = loaded.config.releases.find((r) => r.id === captured.release);
   if (!release) problems.push(`release ${captured.release} is not in the config`);
   const sidecars = Object.entries(captured.sidecars ?? {}).map(([name, source]) => [name, resolve(loaded.directory, source)] as const);
+  const fingerprints = () => [fingerprint(path), ...sidecars.map(([, source]) => (existsSync(source) ? sha256File(source) : "-"))].join(" ");
   let before = "";
   if (!existsSync(path)) {
     problems.push(`${captured.path} does not exist`);
   } else {
-    before = fingerprint(path);
+    before = fingerprints();
     if (captured.sha256 && sha256File(path) !== captured.sha256) problems.push(`${captured.path} does not match its pinned sha256`);
     const userVersion = readUserVersion(path);
     if (release && userVersion !== release.schemaVersion) {
@@ -87,7 +97,7 @@ export function capturedSubject(loaded: LoadedConfig, captured: CapturedFixture)
     problems,
     async install(directory, database) {
       // Recover the copied journal into one self-contained file, as fixtures are.
-      const staging = mkdtempSync(join(tmpdir(), "vanwinkle-captured-"));
+      const staging = trackedDirectory(join(tmpdir(), "vanwinkle-captured-"));
       try {
         const source = new DatabaseSync(copySource(path, staging, database));
         try {
@@ -96,16 +106,20 @@ export function capturedSubject(loaded: LoadedConfig, captured: CapturedFixture)
           source.close();
         }
       } finally {
-        rmSync(staging, { recursive: true, force: true });
+        releasePath(staging);
       }
-      for (const [name, sidecar] of sidecars) copyFileSync(sidecar, join(directory, name));
+      for (const [name, sidecar] of sidecars) copyWritable(sidecar, join(directory, name));
     },
-    verifyUnchanged: () => (before && existsSync(path) && fingerprint(path) !== before ? [`${captured.path} changed during the run`] : []),
+    verifyUnchanged: () => {
+      if (!before) return [];
+      if (!existsSync(path)) return [`${captured.path} was deleted during the run`];
+      return fingerprints() === before ? [] : [`${captured.path} or a file that belongs to it changed during the run`];
+    },
   };
 }
 
 function readUserVersion(path: string): number {
-  const staging = mkdtempSync(join(tmpdir(), "vanwinkle-captured-"));
+  const staging = trackedDirectory(join(tmpdir(), "vanwinkle-captured-"));
   try {
     const db = new DatabaseSync(copySource(path, staging, "copy.sqlite"));
     try {
@@ -114,6 +128,6 @@ function readUserVersion(path: string): number {
       db.close();
     }
   } finally {
-    rmSync(staging, { recursive: true, force: true });
+    releasePath(staging);
   }
 }
