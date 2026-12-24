@@ -58,7 +58,7 @@ export function openNotes(path: string) {
       db.exec("ROLLBACK");
       throw error;
     }
-    // Like Leaflogue, a device identity lives in a file next to the database.
+    // A device identity that lives in a file next to the database.
     // Without it the app thinks it is on a new device and rewrites the row.
     const identity = \`\${path}.device-id\`;
     if (!existsSync(identity)) writeFileSync(identity, randomUUID());
