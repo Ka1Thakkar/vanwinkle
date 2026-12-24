@@ -1,0 +1,757 @@
+import { createHash } from "node:crypto";
+import { availableParallelism } from "node:os";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { DatabaseSync } from "node:sqlite";
+import { loadConfig, releaseModule, type LoadedConfig, type Release } from "./config.ts";
+import type { CrashEvent } from "./crash/instrument.ts";
+import { stableLabel } from "./crash/instrument.ts";
+import { appFiles, compareSidecars, extraFiles, hashDirectory, Scratch, sha256File, stateOf, UnreadableDatabase, type SidecarOptions } from "./files.ts";
+import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures } from "./fixtures.ts";
+import { capturedSubject, fixtureSubject, type UpgradeSubject } from "./subjects.ts";
+import { plainValue } from "./plain.ts";
+import { DEFAULT_TIMEOUT_MS, runChild, mapLimit, type ChildOutcome } from "./runtime/node.ts";
+import { GENERATED_UUID } from "./runtime/determinism.ts";
+import type { ChildJob } from "./runtime/protocol.ts";
+import { compareStates, healthProblems, missingFunction, registerStandIns, type CompareOptions, type DatabaseState } from "./sqlite/inspect.ts";
+
+export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash"] as const;
+export type CheckName = (typeof CHECKS)[number];
+/** Checks that run once per fixture; the others report on the target or on releases. */
+export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash"];
+
+export interface Finding {
+  readonly check: CheckName | "fixtures";
+  readonly severity: "fail" | "warn";
+  /** Fixture id, or `target` for checks on the target alone. */
+  readonly fixture: string;
+  readonly message: string;
+  /** For crash findings: the crash point. */
+  readonly point?: { readonly index: number; readonly label: string };
+}
+
+/** A finding with its id, for `vanwinkle explain <id>`. */
+export interface ReportedFinding extends Finding {
+  /** `check/fixture`, plus `/point` for a crash point. */
+  readonly id: string;
+}
+
+export function findingId(finding: Finding): string {
+  return [finding.check, finding.fixture, ...(finding.point ? [finding.point.index] : [])].join("/");
+}
+
+/** What `explain` narrows a run to. */
+export interface FindingTarget {
+  readonly check: CheckName;
+  readonly fixture: string;
+  readonly point?: number;
+}
+
+export function parseFindingId(id: string): FindingTarget {
+  const parts = id.split("/");
+  const check = parts[0] as CheckName;
+  if (!(CHECKS as readonly string[]).includes(check)) {
+    throw new Error(`${id} is not a finding id from a check (expected check/fixture or crash/fixture/point)`);
+  }
+  const last = parts.at(-1)!;
+  const point = check === "crash" && parts.length > 2 && /^\d+$/.test(last) ? Number(last) : undefined;
+  const fixture = parts.slice(1, point === undefined ? undefined : -1).join("/");
+  if (!fixture) throw new Error(`${id} names no fixture`);
+  return { check, fixture, point };
+}
+
+export interface CheckReport {
+  readonly subject: string;
+  readonly target: string;
+  readonly fixtures: readonly string[];
+  /** The checks that ran. */
+  readonly checks: readonly CheckName[];
+  readonly findings: readonly ReportedFinding[];
+  /** Checks that could not run, such as every check on a fixture the target failed to open. Not passes. */
+  readonly untested: readonly { readonly check: CheckName; readonly fixture: string }[];
+  /** `crashPoints` counts the points where a crash really happened. */
+  readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number; durationMs: number };
+  /** With `keep`: where the databases were kept, or null when they were private and deleted. */
+  readonly kept?: string | null;
+}
+
+export interface CheckOptions {
+  readonly configPath: string;
+  readonly fixturesDir?: string;
+  readonly checks?: readonly CheckName[];
+  readonly jobs?: number;
+  /** Run only this fixture (and crash point), as `explain` does. */
+  readonly only?: FindingTarget;
+  /** Leave every working database in this directory instead of deleting them. */
+  readonly keep?: string;
+  /** With `keep`, also keep copies of private databases. Default false: they are deleted. */
+  readonly keepPrivate?: boolean;
+}
+
+interface Context {
+  readonly loaded: LoadedConfig;
+  scratch: Scratch;
+  readonly findings: Finding[];
+  readonly enabled: ReadonlySet<CheckName>;
+  readonly jobs: number;
+  readonly only?: FindingTarget;
+  /** Files that belong to the database, by name. */
+  readonly sidecars: readonly string[];
+  readonly untested: { check: CheckName; fixture: string }[];
+  readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number };
+}
+
+export async function check(options: CheckOptions): Promise<CheckReport> {
+  const started = performance.now();
+  if (options.jobs !== undefined && (!Number.isInteger(options.jobs) || options.jobs < 1)) throw new Error(`jobs must be a whole number above 0, got ${options.jobs}`);
+  const loaded = await loadConfig(options.configPath);
+  const directory = fixturesDirectory(loaded, options.fixturesDir);
+  const context: Context = {
+    loaded,
+    scratch: new Scratch(),
+    findings: [],
+    enabled: new Set(options.only ? [options.only.check] : options.checks ?? CHECKS),
+    jobs: options.jobs ?? Math.max(2, availableParallelism() - 1),
+    only: options.only,
+    sidecars: [...new Set([...(loaded.config.sidecars ?? []), ...(loaded.config.captured ?? []).flatMap((entry) => Object.keys(entry.sidecars ?? {}))])],
+    untested: [],
+    stats: { crashPoints: 0, distinctCrashStates: 0, releaseRuns: 0 },
+  };
+  for (const problem of await verifyFixtures({ configPath: loaded.path, fixturesDir: directory })) {
+    context.findings.push({ check: "fixtures", severity: "fail", fixture: "-", message: problem });
+  }
+  const fixtures: UpgradeSubject[] = readManifest(directory, loaded.config.subject).fixtures
+    .filter((fixture) => fixture.schemaVersion <= loaded.target.schemaVersion)
+    .map((fixture) => fixtureSubject(directory, fixture));
+  const captured = (loaded.config.captured ?? []).map((entry) => capturedSubject(loaded, entry));
+  for (const subject of captured) {
+    for (const problem of subject.problems) context.findings.push({ check: "fixtures", severity: "fail", fixture: subject.id, message: problem });
+  }
+  const usable = [...fixtures, ...captured.filter((subject) => subject.problems.length === 0)];
+  // Narrowed to one fixture when it is one; findings on the target alone need them all.
+  const named = usable.filter((subject) => subject.id === options.only?.fixture);
+  const subjects = named.length ? named : usable;
+  // Private data is only ever kept on request.
+  const keep = options.keep && (options.keepPrivate || !subjects.some((subject) => subject.private)) ? options.keep : undefined;
+  if (keep) context.scratch = new Scratch(keep);
+  try {
+    const upgraded: { fixture: UpgradeSubject; golden: string }[] = [];
+    for (const fixture of subjects) {
+      let golden: string | undefined;
+      try {
+        golden = await checkFixture(context, fixture);
+      } catch (error) {
+        if (!(error instanceof UnreadableDatabase)) throw error;
+        context.findings.push({ check: "fixtures", severity: "fail", fixture: fixture.id, message: `SQLite cannot read it: ${error.message}` });
+      }
+      if (golden) upgraded.push({ fixture, golden });
+      else for (const check of PER_FIXTURE) if (check !== "upgrade" && context.enabled.has(check)) context.untested.push({ check, fixture: fixture.id });
+    }
+    // Only databases that actually went through migrations say anything about them.
+    const migrated = upgraded.filter(({ fixture }) => fixture.schemaVersion < loaded.target.schemaVersion);
+    if (context.enabled.has("fresh-equivalence") && migrated.length) await checkFreshEquivalence(context, migrated);
+    // Retreat reports app messages too, so prefer a database that is not private.
+    const shareable = upgraded.filter(({ fixture }) => !fixture.private);
+    const newest = (shareable.filter(({ fixture }) => fixture.schemaVersion < loaded.target.schemaVersion).at(-1) ?? shareable.at(-1))?.golden;
+    if (context.enabled.has("retreat")) {
+      if (newest) await checkRetreat(context, newest);
+      else context.untested.push({ check: "retreat", fixture: "target" });
+    }
+    if (context.enabled.has("same-version")) await checkSameVersion(context);
+  } finally {
+    context.scratch.dispose();
+    for (const subject of captured) {
+      for (const problem of subject.verifyUnchanged()) context.findings.push({ check: "fixtures", severity: "fail", fixture: subject.id, message: problem });
+    }
+  }
+  return {
+    subject: loaded.config.subject,
+    target: loaded.target.id,
+    fixtures: subjects.map((subject) => subject.id),
+    checks: CHECKS.filter((name) => context.enabled.has(name)),
+    findings: context.findings.map((finding) => ({ id: findingId(finding), ...finding })),
+    untested: context.untested,
+    stats: { ...context.stats, durationMs: Math.round(performance.now() - started) },
+    ...(options.keep ? { kept: keep ?? null } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+
+function releaseById(loaded: LoadedConfig, id: string): Release {
+  const release = loaded.config.releases.find((r) => r.id === id);
+  if (!release) throw new Error(`Fixture written by unknown release ${id}`);
+  return release;
+}
+
+async function open(context: Context, release: Release, directory: string, extra: Partial<ChildJob> = {}): Promise<ChildOutcome> {
+  context.stats.releaseRuns++;
+  return runChild({
+    configPath: context.loaded.path,
+    releaseId: release.id,
+    modulePath: await releaseModule(context.loaded, release),
+    dbPath: join(directory, context.loaded.database),
+    workDir: directory,
+    op: "open",
+    ...extra,
+  }, context.loaded.config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+}
+
+/**
+ * An outcome for a finding. Its message comes from the app and may quote
+ * data, so for private subjects only a digest is shown: identical errors
+ * still group, and nothing of the text leaves the machine.
+ */
+const describe = (outcome: ChildOutcome, hidden = false) => {
+  if (!("message" in outcome.result)) return outcome.result.status;
+  const { status, message } = outcome.result;
+  if (!hidden) return `${status}: ${message}`;
+  return `${status} (message hidden: private data; digest ${createHash("sha256").update(message).digest("hex").slice(0, 12)})`;
+};
+
+const state = (context: Context, directory: string) => stateOf(directory, context.loaded.database);
+
+/** The state after a step, or undefined with a report when SQLite cannot read what the step left. */
+function stateOr(context: Context, directory: string, unreadable: (why: string) => void): DatabaseState | undefined {
+  try {
+    return state(context, directory);
+  } catch (error) {
+    if (!(error instanceof UnreadableDatabase)) throw error;
+    unreadable(`SQLite cannot read the database: ${error.message}`);
+    return undefined;
+  }
+}
+
+/** Every difference between two database directories: schema, data and the declared sidecar files. */
+function differencesBetween(
+  context: Context,
+  expected: { readonly directory: string; readonly state: DatabaseState },
+  actual: { readonly directory: string; readonly state: DatabaseState },
+  options: CompareOptions & SidecarOptions = {},
+): string[] {
+  return [
+    ...compareStates(expected.state, actual.state, options),
+    ...compareSidecars(expected.directory, actual.directory, context.sidecars, { ...options, ignore: [...(options.ignore ?? []), ...(options.volatile ?? [])] }),
+  ];
+}
+
+/** Undeclared files next to the database: those `actual` adds and those it lacks. */
+function fileChanges(context: Context, expected: string, actual: string): { added: string[]; missing: string[] } {
+  const ignore = new Set([context.loaded.database, ...context.sidecars]);
+  const was = appFiles(expected, ignore);
+  const now = appFiles(actual, ignore);
+  return { added: extraFiles(now, was), missing: extraFiles(was, now) };
+}
+
+/**
+ * File names for a finding. An app may name files after its data, so for
+ * private subjects every name that is not from the config becomes a digest.
+ */
+function fileNames(context: Context, names: readonly string[], hidden: boolean): string {
+  return (hidden ? names.map((name) => hideFile(context, name)) : names).join(", ");
+}
+
+const digest = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 8);
+
+function hideFile(context: Context, path: string): string {
+  const known = new Set([context.loaded.database, ...["-wal", "-shm", "-journal"].map((suffix) => context.loaded.database + suffix), ...context.sidecars, "(outside)", "(descriptor)", ""]);
+  return path.split("/").map((part) => (known.has(part) ? part : `<file ${digest(stableLabel(part))}>`)).join("/");
+}
+
+/** A crash point's label, without file names and quoted literals for private subjects. */
+function pointLabel(context: Context, point: CrashEvent, hidden: boolean): string {
+  if (!hidden) return point.label;
+  let label = point.label;
+  for (const file of [...(point.files ?? [])].sort((a, b) => b.length - a.length)) label = label.replaceAll(file, () => hideFile(context, file));
+  return redactPrivate(label);
+}
+
+const volatile = (context: Context) => context.loaded.config.expect?.volatile ?? [];
+
+/** For comparing two runs that took different routes: generated ids count as equal. */
+const acrossRuns = (context: Context) => ({
+  volatile: volatile(context),
+  generated: context.loaded.config.deterministic ? GENERATED_UUID : undefined,
+});
+
+/** Upgrade one fixture to the target and run every per-fixture check. Returns the golden directory. */
+async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<string | undefined> {
+  const { loaded, findings, enabled } = context;
+  const target = loaded.target;
+  const fixtureRelease = releaseById(loaded, fixture.release);
+  const fail = (check: CheckName, message: string) => findings.push({ check, severity: "fail", fixture: fixture.id, message });
+  const why = (outcome: ChildOutcome) => describe(outcome, fixture.private);
+
+  const base = context.scratch.directory(fixture.id);
+  await fixture.install(base, loaded.database);
+  const before = state(context, base);
+
+  const golden = context.scratch.copy(base, "golden");
+  const upgraded = await open(context, target, golden, { probe: true });
+  if (upgraded.result.status !== "ok") {
+    fail("upgrade", `${target.id} failed on it: ${why(upgraded)}`);
+    return undefined;
+  }
+  const after = stateOr(context, golden, (problem) => fail("upgrade", `after ${target.id} upgraded it, ${problem}`));
+  if (!after) return undefined;
+  const atBase = { directory: base, state: before };
+  const atGolden = { directory: golden, state: after };
+
+  if (enabled.has("upgrade")) {
+    const warn = (message: string) => findings.push({ check: "upgrade", severity: "warn", fixture: fixture.id, message });
+    if (upgraded.result.lingering) {
+      warn(`${target.id} still had work running 5 s after runtime.close, so it was cut off; what that work does is not tested`);
+    }
+    if (after.unchecked.length) warn(`integrity and invariants are only partly checked: the schema needs the app's own ${after.unchecked.join(", ")}`);
+    if (after.pragmas.userVersion !== target.schemaVersion) {
+      fail("upgrade", `user_version is ${after.pragmas.userVersion} after upgrading, expected ${target.schemaVersion}`);
+    }
+    for (const problem of healthProblems(after)) fail("upgrade", problem);
+    // An invariant the fixture already breaks says nothing about the upgrade, unless the upgrade makes it worse.
+    const already = new Map(invariantResults(context, base).map((result) => [result.name, result]));
+    for (const result of invariantResults(context, golden)) {
+      const was = already.get(result.name);
+      const rows = (count: number, example: Row | undefined) => `${count} rows${fixture.private || !example ? "" : `, e.g. ${short(example)}`}`;
+      if (result.error) {
+        fail("upgrade", `invariant "${result.name}" could not run: ${result.error}`);
+        continue;
+      }
+      if (!result.rows.length) continue;
+      const known = was?.rows ?? [];
+      const added = newRows(known, result.rows);
+      if (!added.length) warn(`invariant "${result.name}" fails for ${rows(result.rows.length, result.rows[0])}, but it already failed for ${known.length} rows before upgrading`);
+      else if (!known.length) fail("upgrade", `invariant "${result.name}" fails for ${rows(added.length, added[0])}`);
+      else fail("upgrade", `invariant "${result.name}" newly fails for ${rows(added.length, added[0])} (it failed for ${known.length} others before upgrading)`);
+    }
+  }
+
+  if (enabled.has("preservation")) {
+    const changes = [...Object.keys(loaded.config.expect?.changes ?? {}), ...fixture.changes];
+    for (const difference of differencesBetween(context, atBase, atGolden, { schema: false, volatile: volatile(context), ignore: changes, mayAppear: true })) {
+      fail("preservation", difference);
+    }
+    if (loaded.config.runtime.probe) {
+      const original = await open(context, fixtureRelease, context.scratch.copy(base, "probe"), { probe: true });
+      if (original.result.status !== "ok") fail("preservation", `${fixtureRelease.id} could not read its own fixture: ${why(original)}`);
+      else {
+        const normalize = (output: unknown, release: Release) =>
+          loaded.config.normalizeProbe ? plainValue(loaded.config.normalizeProbe(output, release), "normalizeProbe") : output;
+        const subset = loaded.config.probeMatch === "subset";
+        // Schema names are the only probe keys known not to be data.
+        const names = new Set([before, after].flatMap((s) => Object.entries(s.tables).flatMap(([table, info]) => [table, ...info.columns])));
+        try {
+          const was = normalize(original.result.probe, fixtureRelease);
+          const now = normalize(upgraded.result.probe, target);
+          const at = firstDifference(was, now, [], subset);
+          if (at) fail("preservation", probeDifference(at, fixtureRelease.id, target.id, fixture.private ? names : undefined));
+        } catch (error) {
+          const { message } = error as Error;
+          fail("preservation", `comparing probe outputs failed: ${fixture.private ? `(message hidden: private data; digest ${digest(message)})` : message}`);
+        }
+      }
+    }
+  }
+
+  if (enabled.has("reopen")) {
+    const again = context.scratch.copy(golden, "reopen");
+    const reopened = await open(context, target, again);
+    if (reopened.result.status !== "ok") fail("reopen", `${target.id} could not reopen its own upgrade: ${why(reopened)}`);
+    else {
+      const now = stateOr(context, again, (problem) => fail("reopen", `after reopening, ${problem}`));
+      for (const difference of now ? differencesBetween(context, atGolden, { directory: again, state: now }, { volatile: volatile(context) }) : []) {
+        fail("reopen", `reopening changed the database: ${difference}`);
+      }
+    }
+  }
+
+  if (enabled.has("path-independence")) {
+    const steps = fixtureReleases(loaded).filter((r) => r.schemaVersion > fixture.schemaVersion && r.schemaVersion < target.schemaVersion);
+    if (steps.length) {
+      const stepwise = context.scratch.copy(base, "stepwise");
+      let broken = false;
+      for (const step of [...steps, target]) {
+        const outcome = await open(context, step, stepwise);
+        if (outcome.result.status !== "ok") {
+          fail("path-independence", `stepping through ${step.id} failed: ${why(outcome)}`);
+          broken = true;
+          break;
+        }
+      }
+      if (!broken) {
+        const route = [fixture.release, ...steps.map((s) => s.id), target.id].join(" → ");
+        const now = stateOr(context, stepwise, (problem) => fail("path-independence", `after ${route}, ${problem}`));
+        for (const difference of now ? differencesBetween(context, atGolden, { directory: stepwise, state: now }, acrossRuns(context)) : []) {
+          fail("path-independence", `${route} differs from ${fixture.release} → ${target.id}: ${difference}`);
+        }
+      }
+    }
+  }
+
+  if (enabled.has("crash")) await checkCrashes(context, fixture, fixtureRelease, atBase, atGolden);
+  return golden;
+}
+
+type Row = Record<string, unknown>;
+
+interface InvariantResult {
+  readonly name: string;
+  /** Rows the invariant's query returned: the rows that break it. */
+  readonly rows: readonly Row[];
+  readonly error?: string;
+}
+
+/** Rows in `after` that `before` lacks, compared on the columns both have (the upgrade may add some). */
+function newRows(before: readonly Row[], after: readonly Row[]): Row[] {
+  if (!before.length || !after.length) return [...after];
+  const shared = Object.keys(before[0]!).filter((column) => Object.hasOwn(after[0]!, column));
+  const key = (row: Row) => JSON.stringify(shared.map((column) => {
+    const value = row[column];
+    return [typeof value, value instanceof Uint8Array ? Buffer.from(value).toString("hex") : String(value)];
+  }));
+  const left = new Map<string, number>();
+  for (const row of before) left.set(key(row), (left.get(key(row)) ?? 0) + 1);
+  return after.filter((row) => {
+    const count = left.get(key(row)) ?? 0;
+    if (count) left.set(key(row), count - 1);
+    return count === 0;
+  });
+}
+
+/** A function the schema needs and this connection lacks, if any. */
+function schemaFunction(db: DatabaseSync): string | undefined {
+  try {
+    db.prepare("PRAGMA quick_check").all();
+    return undefined;
+  } catch (error) {
+    return missingFunction(error);
+  }
+}
+
+function invariantResults(context: Context, directory: string): InvariantResult[] {
+  const invariants = context.loaded.config.invariants ?? [];
+  if (!invariants.length) return [];
+  const copy = context.scratch.copy(directory, "invariants");
+  const db = new DatabaseSync(join(copy, context.loaded.database));
+  const read = (sql: string): Row[] => {
+    const statement = db.prepare(sql);
+    statement.setReadBigInts(true);
+    return statement.all();
+  };
+  try {
+    // An index or CHECK may name a function only the app has. It needs to exist, but an invariant that uses it cannot run.
+    for (let missing, last; (missing = schemaFunction(db)) && missing !== last; last = missing) registerStandIns(db, [missing]);
+    return invariants.map((invariant) => {
+      try {
+        return { name: invariant.name, rows: read(invariant.sql) };
+      } catch (error) {
+        return { name: invariant.name, rows: [], error: (error as Error).message };
+      }
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function checkFreshEquivalence(context: Context, migrated: readonly { fixture: UpgradeSubject; golden: string }[]): Promise<void> {
+  const { loaded } = context;
+  const fresh = context.scratch.directory("fresh");
+  const outcome = await open(context, loaded.target, fresh);
+  const fail = (fixture: string, message: string) => context.findings.push({ check: "fresh-equivalence", severity: "fail", fixture, message });
+  if (outcome.result.status !== "ok") return void fail("target", `${loaded.target.id} could not create a new database: ${describe(outcome)}`);
+  if (!existsSync(join(fresh, loaded.database))) return void fail("target", `${loaded.target.id} did not create ${loaded.database}`);
+  const schema = loaded.config.schema?.compare ?? "exact";
+  const freshState = state(context, fresh);
+  for (const { fixture, golden } of migrated) {
+    for (const difference of compareStates(freshState, state(context, golden), { schema, data: false })) {
+      fail(fixture.id, `the upgraded database differs from a fresh install: ${difference}`);
+    }
+  }
+}
+
+/**
+ * Releases that declare the same schema version must create the same schema.
+ * If a migration was edited after it shipped, databases written by the first
+ * release say they are at that version but never get the edit.
+ */
+async function checkSameVersion(context: Context): Promise<void> {
+  const { loaded } = context;
+  const groups = new Map<number, Release[]>();
+  for (const release of loaded.config.releases) {
+    if (release.schemaVersion > loaded.target.schemaVersion) continue;
+    groups.set(release.schemaVersion, [...(groups.get(release.schemaVersion) ?? []), release]);
+  }
+  const shared = [...groups.values()].filter((group) => group.length > 1);
+  const schema = loaded.config.schema?.compare ?? "exact";
+  await mapLimit(shared, context.jobs, async (group) => {
+    const fresh = await mapLimit(group, context.jobs, async (release) => {
+      const directory = context.scratch.directory("same-version");
+      const outcome = await open(context, release, directory);
+      return { release, directory, outcome };
+    });
+    const [first, ...rest] = fresh;
+    const fixture = `schema-${first!.release.schemaVersion}`;
+    const fail = (message: string) => context.findings.push({ check: "same-version", severity: "fail", fixture, message });
+    for (const { release, outcome } of fresh) {
+      if (outcome.result.status !== "ok") fail(`${release.id} could not create a new database: ${describe(outcome)}`);
+    }
+    if (first!.outcome.result.status !== "ok") return;
+    const expected = state(context, first!.directory);
+    for (const other of rest) {
+      if (other.outcome.result.status !== "ok") continue;
+      const differences = compareStates(expected, state(context, other.directory), { schema, data: false });
+      if (differences.length) {
+        fail(`${first!.release.id} and ${other.release.id} both create schema ${first!.release.schemaVersion}, but differently `
+          + `(was a migration edited after it shipped?). Databases from ${first!.release.id} never get the change:\n    `
+          + differences.join("\n    "));
+      }
+    }
+  });
+}
+
+/** Every older release must refuse the upgraded database and leave it untouched. */
+async function checkRetreat(context: Context, golden: string): Promise<void> {
+  const { loaded } = context;
+  const original = state(context, golden);
+  const older = loaded.config.releases.filter((r) => r.schemaVersion < loaded.target.schemaVersion);
+  const results = await mapLimit(older, context.jobs, async (release) => {
+    const copy = context.scratch.copy(golden, "retreat");
+    return { release, copy, outcome: await open(context, release, copy) };
+  });
+  for (const { release, copy, outcome } of results) {
+    const add = (severity: Finding["severity"], message: string) =>
+      context.findings.push({ check: "retreat", severity, fixture: "target", message: `${release.id}: ${message}` });
+    const status = outcome.result.status;
+    if (status === "ok" && !release.opensNewer) {
+      add("fail", `opened a schema-${loaded.target.schemaVersion} database without refusing (it only knows schema ${release.schemaVersion})`);
+    } else if (status === "error" || status === "crashed") {
+      add("warn", `failed with an error that does not match the refusal pattern: ${describe(outcome)}`);
+    }
+    if (status !== "ok" || !release.opensNewer) {
+      const now = stateOr(context, copy, (problem) => add("fail", `after it ran, ${problem}`));
+      for (const difference of now ? differencesBetween(context, { directory: golden, state: original }, { directory: copy, state: now }) : []) {
+        add("fail", `changed the newer database: ${difference}`);
+      }
+      const { added, missing } = fileChanges(context, golden, copy);
+      if (missing.length) add("warn", `deleted files next to the newer database: ${missing.join(", ")}`);
+      if (added.length) add("warn", `left files next to the newer database: ${added.join(", ")}`);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Crash: Stage A logical crash points.
+
+/** Out-of-transaction events and fs/close events always; a sample of in-transaction ones. */
+export function selectCrashPoints(events: readonly CrashEvent[], sample: number): CrashEvent[] {
+  const chosen = new Set<number>();
+  let run: CrashEvent[] = [];
+  const flush = () => {
+    if (!run.length) return;
+    const picks = sample <= 0 ? [] : sample === 1 ? [0] : Array.from({ length: sample }, (_, i) => Math.round((i * (run.length - 1)) / (sample - 1)));
+    for (const pick of picks) chosen.add(run[pick]!.index);
+    run = [];
+  };
+  for (const event of events) {
+    if (event.inTransaction && event.kind !== "fs") run.push(event);
+    else { flush(); chosen.add(event.index); }
+  }
+  flush();
+  return events.filter((event) => chosen.has(event.index));
+}
+
+/** Evenly spaced picks, first and last included. */
+function spread<T>(items: readonly T[], count: number): T[] {
+  if (count >= items.length) return [...items];
+  if (count <= 0) return [];
+  if (count === 1) return [items[Math.floor((items.length - 1) / 2)]!];
+  return Array.from({ length: count }, (_, i) => items[Math.round((i * (items.length - 1)) / (count - 1))]!);
+}
+
+/** At most `max` points: file operations and closes first, then SQL points spread evenly. */
+export function limitCrashPoints(points: readonly CrashEvent[], max: number): CrashEvent[] {
+  if (points.length <= max) return [...points];
+  const files = points.filter((point) => point.kind === "fs" || point.kind === "close");
+  const sql = points.filter((point) => point.kind !== "fs" && point.kind !== "close");
+  const kept = [...spread(files, max), ...spread(sql, Math.max(0, max - files.length))];
+  return kept.sort((a, b) => a.index - b.index);
+}
+
+async function checkCrashes(
+  context: Context,
+  fixture: UpgradeSubject,
+  fixtureRelease: Release,
+  original: { readonly directory: string; readonly state: DatabaseState },
+  golden: { readonly directory: string; readonly state: DatabaseState },
+): Promise<void> {
+  const { loaded, findings } = context;
+  const target = loaded.target;
+  const base = original.directory;
+  const shownLabel = (point: CrashEvent) => pointLabel(context, point, fixture.private);
+  const add = (severity: Finding["severity"], message: string, point?: CrashEvent): void => {
+    findings.push({ check: "crash", severity, fixture: fixture.id, message, ...(point ? { point: { index: point.index, label: shownLabel(point) } } : {}) });
+  };
+  const why = (outcome: ChildOutcome) => describe(outcome, fixture.private);
+
+  const recorded = context.scratch.copy(base, "record");
+  const record = await open(context, target, recorded, { crash: { mode: "record" } });
+  if (record.result.status !== "ok" || !record.result.events) return add("fail", `recording the upgrade failed: ${why(record)}`);
+  // A safety net: an upgrade that changes the database without one recorded write was not seen at all.
+  const writes = record.result.events.some((event) => event.kind === "sql" || event.kind === "run" || event.files?.includes(`/${loaded.database}`));
+  if (!writes && compareStates(original.state, golden.state).length) {
+    add("fail", "the upgrade changed the database, but vanwinkle saw no write, so it cannot crash it there (does another process do the writing?)");
+  }
+  const selected = selectCrashPoints(record.result.events, loaded.config.crash?.sampleInTransaction ?? 3);
+  const max = loaded.config.crash?.maxPoints;
+  // explain names its point, so the limit never hides it.
+  const points = context.only?.point !== undefined
+    ? selected.filter((point) => point.index === context.only!.point)
+    : max !== undefined ? limitCrashPoints(selected, max) : selected;
+  if (points.length < selected.length && context.only?.point === undefined) {
+    add("warn", `crash coverage reduced by crash.maxPoints: tested ${points.length} of ${selected.length} crash points`);
+  }
+  // What the old release sees when it opens its own fixture normally.
+  const retreatBaseline = context.scratch.copy(base, "retreat-baseline");
+  const baselineOutcome = await open(context, fixtureRelease, retreatBaseline);
+  const baselineState = baselineOutcome.result.status === "ok" ? stateOr(context, retreatBaseline, () => undefined) : undefined;
+  const seen = new Set<string>();
+  let reached = 0;
+
+  await mapLimit(points, context.jobs, async (point) => {
+    const crashed = context.scratch.copy(base, `crash-${point.index}`);
+    const killed = await open(context, target, crashed, { crash: { mode: "kill", at: point.index } });
+    if (killed.result.status !== "killed" || killed.signal !== "SIGKILL") {
+      return add("warn", `crash point was not reached, so it was not tested; the upgrade may not be deterministic (${why(killed)})`, point);
+    }
+    reached++;
+    context.stats.crashPoints++;
+    if (killed.result.event.label !== point.label) {
+      add("warn", `crash point drifted: recorded "${shownLabel(point)}", killed at "${shownLabel(killed.result.event)}"`, point);
+    }
+    const key = hashDirectory(crashed);
+    if (seen.has(key)) return;
+    seen.add(key);
+    context.stats.distinctCrashStates++;
+
+    // Recovery: the target must finish the job and end up exactly where an uninterrupted upgrade does.
+    const recovered = context.scratch.copy(crashed, "recover");
+    const recovery = await open(context, target, recovered);
+    if (recovery.result.status !== "ok") {
+      add("fail", `after a crash, ${target.id} cannot open the database: ${why(recovery)}`, point);
+    } else {
+      const now = stateOr(context, recovered, (problem) => add("fail", `after a crash and reopen, ${problem}`, point));
+      for (const difference of now ? differencesBetween(context, golden, { directory: recovered, state: now }, acrossRuns(context)) : []) {
+        add("fail", `after a crash and reopen, the database differs from an uninterrupted upgrade: ${difference}`, point);
+      }
+      const { added: litter, missing } = fileChanges(context, golden.directory, recovered);
+      const shown = (names: readonly string[]) => fileNames(context, names, fixture.private);
+      if (missing.length) add("warn", `files an uninterrupted upgrade leaves are missing after recovery: ${shown(missing)}`, point);
+      if (litter.length) {
+        const twice = await litterAfterSecondCrash(context, crashed, point, golden.directory);
+        if (twice && twice.length > litter.length) {
+          add("fail", `files pile up: ${litter.length} left behind after one crash here and recovery, ${twice.length} after two (${shown(twice)}); every interrupted upgrade adds more`, point);
+        } else {
+          add("warn", `files left behind after recovery: ${shown(litter)}`, point);
+        }
+      }
+    }
+
+    // Retreat: the user goes back to the release they had. It must refuse cleanly or see its own data intact.
+    const retreated = context.scratch.copy(crashed, "crash-retreat");
+    const retreat = await open(context, fixtureRelease, retreated);
+    if (retreat.result.status === "refused") {
+      // A crash can leave a file SQLite cannot read. Refusing it is right, as long as it stays as it was.
+      const crashedState = stateOr(context, crashed, () => undefined);
+      const now = stateOr(context, retreated, (problem) => {
+        if (crashedState) add("fail", `after ${fixtureRelease.id} refused the crashed database, ${problem}`, point);
+      });
+      const was = { directory: crashed, state: crashedState! };
+      const differences = crashedState && now ? differencesBetween(context, was, { directory: retreated, state: now })
+        : [...(sha256File(join(crashed, loaded.database)) === sha256File(join(retreated, loaded.database)) ? [] : ["its bytes changed"]), ...compareSidecars(crashed, retreated, context.sidecars)];
+      for (const difference of differences) add("fail", `${fixtureRelease.id} refused the crashed database but changed it: ${difference}`, point);
+    } else if (retreat.result.status === "ok") {
+      const now = stateOr(context, retreated, (problem) => add("fail", `after ${fixtureRelease.id} opened the crashed database, ${problem}`, point));
+      if (baselineState && now) {
+        for (const difference of differencesBetween(context, { directory: retreatBaseline, state: baselineState }, { directory: retreated, state: now }, acrossRuns(context))) {
+          add("fail", `${fixtureRelease.id} opened the crashed database but sees different data: ${difference}`, point);
+        }
+      }
+    } else {
+      add("fail", `${fixtureRelease.id} cannot open the crashed database: ${why(retreat)}`, point);
+    }
+  });
+  if (points.length && !reached) add("fail", "no crash point was reached, so no crash was tested");
+}
+
+/**
+ * Crashes the target a second time at the same point (matched by label),
+ * starting from the already crashed database, then recovers. Returns the
+ * leftover files, or undefined when the point is not reached again.
+ */
+async function litterAfterSecondCrash(context: Context, crashed: string, point: CrashEvent, golden: string): Promise<string[] | undefined> {
+  const { loaded } = context;
+  const record = await open(context, loaded.target, context.scratch.copy(crashed, "record-again"), { crash: { mode: "record" } });
+  if (record.result.status !== "ok" || !record.result.events) return undefined;
+  const again = record.result.events.find((event) => event.label === point.label);
+  if (!again) return undefined;
+  const directory = context.scratch.copy(crashed, "crash-again");
+  const killed = await open(context, loaded.target, directory, { crash: { mode: "kill", at: again.index } });
+  if (killed.result.status !== "killed") return undefined;
+  if ((await open(context, loaded.target, directory)).result.status !== "ok") return undefined;
+  return fileChanges(context, golden, directory).added;
+}
+
+/**
+ * Hides quoted literals in a vanwinkle-made label (SQL action and table, or a
+ * file path), for private subjects. App-provided messages are not redacted
+ * this way: they are dropped entirely (see `describe`), because no heuristic
+ * can tell a private value from an identifier in free text.
+ */
+export function redactPrivate(text: string): string {
+  return text.replace(/'(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|`[^`]*`/g, (match) => `${match[0]}<hidden>${match[0]}`);
+}
+
+interface ProbeDifference {
+  /** Object keys and array indexes down to the difference. */
+  readonly path: readonly (string | number)[];
+  readonly was: unknown;
+  readonly now: unknown;
+}
+
+/** Where two probe outputs differ. With `names` (private data), values are hidden and so is every key not among them. */
+function probeDifference({ path, was, now }: ProbeDifference, oldId: string, newId: string, names?: ReadonlySet<string>): string {
+  const where = path.map((part) => (typeof part === "number" ? `[${part}]` : `.${!names || part === "length" || names.has(part) ? part : `<key ${digest(part)}>`}`)).join("");
+  const at = `probe output differs at ${where || "the top level"}`;
+  return names ? `${at} (values hidden: private data)` : `${at}: ${oldId} read ${short(was)}, ${newId} read ${short(now)}`;
+}
+
+/**
+ * The first place `b` differs from `a`, both plain values (see `plainValue`).
+ * With `subset`, keys only `b` has are ignored, so `b` may show more than `a`
+ * but not less or different.
+ */
+function firstDifference(a: unknown, b: unknown, path: readonly (string | number)[], subset = false): ProbeDifference | undefined {
+  if (isDeepStrictEqual(a, b)) return undefined;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return { path: [...path, "length"], was: a.length, now: b.length };
+    for (let i = 0; i < a.length; i++) {
+      const found = firstDifference(a[i], b[i], [...path, i], subset);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
+    const keys = subset ? Object.keys(a) : [...new Set([...Object.keys(a), ...Object.keys(b)])];
+    for (const key of keys) {
+      const found = firstDifference((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], [...path, key], subset);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  return { path, was: a, now: b };
+}
+
+function short(value: unknown): string {
+  const text = JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? v.toString() : v)) ?? String(value);
+  return text.length > 160 ? `${text.slice(0, 157)}...` : text;
+}

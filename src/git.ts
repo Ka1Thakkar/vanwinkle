@@ -1,0 +1,77 @@
+import { execFileSync } from "node:child_process";
+import { dirname } from "node:path";
+
+/**
+ * Read-only git access. vanwinkle never checks out, fetches or writes in a
+ * subject repository: everything goes through rev-parse, log, show and archive.
+ */
+/** Git hooks and wrappers export these, and they would point every command at the wrong repository. */
+const environment = Object.fromEntries(Object.entries(process.env)
+  .filter(([name]) => !/^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|PREFIX|CEILING_DIRECTORIES)$/.test(name)));
+
+function git(repo: string, args: readonly string[], input?: Buffer): Buffer {
+  try {
+    return execFileSync("git", ["-C", repo, ...args], { maxBuffer: 1 << 30, input, env: environment, stdio: ["pipe", "pipe", "pipe"] });
+  } catch (error) {
+    const stderr = (error as { stderr?: Buffer }).stderr?.toString().trim();
+    throw new Error(`git ${args[0]} failed in ${repo}: ${stderr || (error as Error).message}`);
+  }
+}
+
+export function resolveCommit(repo: string, ref: string): string {
+  return git(repo, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).toString().trim();
+}
+
+export interface CommitInfo {
+  readonly commit: string;
+  readonly date: string;
+  readonly subject: string;
+}
+
+/** Commits on `ref` that changed `path`, oldest first. */
+export function commitsTouching(repo: string, ref: string, path: string, firstParent: boolean): CommitInfo[] {
+  const out = git(repo, [
+    "log", "--reverse", "--format=%H%x09%cI%x09%s", ...(firstParent ? ["--first-parent"] : []),
+    "--end-of-options", ref, "--", path,
+  ]).toString();
+  return out.split("\n").filter(Boolean).map((line) => {
+    const [commit, date, ...subject] = line.split("\t");
+    return { commit: commit!, date: date!, subject: subject.join("\t") };
+  });
+}
+
+export function commitInfo(repo: string, commit: string): CommitInfo {
+  const [hash, date, ...subject] = git(repo, ["show", "-s", "--format=%H%x09%cI%x09%s", commit]).toString().trim().split("\t");
+  return { commit: hash!, date: date!, subject: subject.join("\t") };
+}
+
+/** A file's contents at a commit, or undefined when it does not exist there. */
+export function showFile(repo: string, commit: string, path: string): string | undefined {
+  try {
+    return git(repo, ["show", `${commit}:${path}`]).toString();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Writes the tree of `commit` (optionally only `paths`) into an existing empty directory. */
+export function archiveTree(repo: string, commit: string, directory: string, paths: readonly string[] = []): void {
+  const tar = git(repo, ["archive", "--format=tar", commit, ...(paths.length ? ["--", ...paths] : [])]);
+  execFileSync("tar", ["-x", "-f", "-", "-C", directory], { input: tar, stdio: ["pipe", "ignore", "pipe"] });
+}
+
+/** Applies a unified diff to a plain directory (not a repository). */
+export function applyPatch(directory: string, patch: string): void {
+  try {
+    // The ceiling stops git from finding a repository above the directory,
+    // where it would apply paths relative to that repository instead.
+    execFileSync("git", ["apply", "--whitespace=nowarn", patch], {
+      cwd: directory,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, GIT_CEILING_DIRECTORIES: dirname(directory) },
+    });
+  } catch (error) {
+    const stderr = (error as { stderr?: Buffer }).stderr?.toString().trim();
+    throw new Error(`Patch ${patch} does not apply: ${stderr || (error as Error).message}`);
+  }
+}

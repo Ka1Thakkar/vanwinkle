@@ -1,0 +1,242 @@
+import { dirname, isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { GitSource } from "./materialize.ts";
+import type { DiscoverConfig } from "./releases.ts";
+import type { SynthesisOptions } from "./synthesize.ts";
+
+/** A shipped (or candidate) build of the subject. */
+export interface Release {
+  readonly id: string;
+  /** The schema version this release writes. Several releases may share one. */
+  readonly schemaVersion: number;
+  /** Module that holds this release's database code, relative to the config file. */
+  readonly module?: string;
+  /** Build this release from a git commit instead (see `gitReleases`). Exactly one of `module` and `source`. */
+  readonly source?: GitSource;
+  /** Free-form data handed to the runtime, for example build options. */
+  readonly options?: unknown;
+  /** How this release refuses a database it is too old for. Overrides `Config.refusal`. */
+  readonly refusal?: RegExp;
+  /** Declare that this release may open newer databases (it is forward compatible). */
+  readonly opensNewer?: boolean;
+}
+
+/**
+ * How vanwinkle drives a release's own code. Every function runs in a child
+ * process that imported the release module, so the config file must be
+ * importable on its own.
+ */
+export interface Runtime<Module = any, Handle = any> {
+  open(module: Module, path: string, release: Release): Handle | Promise<Handle>;
+  close(handle: Handle, release: Release): void | Promise<void>;
+  /** Writes representative data through the release's own API, for fixtures. */
+  seed?(handle: Handle, release: Release, module: Module): void | Promise<void>;
+  /** An app-level read; old and new outputs must match after `normalizeProbe`. */
+  probe?(handle: Handle, release: Release, module: Module): unknown;
+}
+
+/**
+ * A database captured from a real install, such as a copy of your own
+ * library. It stays where it is: vanwinkle opens it read-only, copies it with
+ * SQLite's backup API, and checks afterwards that it did not change.
+ */
+export interface CapturedFixture {
+  readonly id: string;
+  /** Relative to the config file. */
+  readonly path: string;
+  /** The release this database belongs to. Its schema version must match the file's user_version. */
+  readonly release: string;
+  /** Pin the file's SHA-256, so a replaced or modified file is noticed. */
+  readonly sha256?: string;
+  /** Sidecar files to put next to the copy: file name mapped to a path relative to the config file. */
+  readonly sidecars?: Readonly<Record<string, string>>;
+  /** Keep data values out of reports: only counts, names and digests. Default true. */
+  readonly private?: boolean;
+  /** Intended changes for this database only, like `expect.changes`. */
+  readonly changes?: Readonly<Record<string, string>>;
+}
+
+export interface Invariant {
+  readonly name: string;
+  /** A query that must return zero rows. */
+  readonly sql: string;
+}
+
+export interface Config {
+  readonly subject: string;
+  /** File name of the database inside its directory. Default `app.sqlite`. */
+  readonly database?: string;
+  /**
+   * Other files next to the database that are part of its state, such as a
+   * device identity, by file name. Fixtures capture them when a release writes
+   * them, every check starts with them in place, and losing or changing one
+   * counts like losing data. If an upgrade changes one on purpose, name it in
+   * `expect.changes`.
+   */
+  readonly sidecars?: readonly string[];
+  /** Oldest first. */
+  readonly releases: readonly Release[];
+  /** Release id to upgrade to. Default: the last release. */
+  readonly target?: string;
+  readonly runtime: Runtime;
+  /** How releases refuse a newer database. */
+  readonly refusal?: RegExp;
+  readonly fixtures?: {
+    readonly dir: string;
+    /**
+     * Also capture a `wal-pending` fixture for this many of the newest
+     * schema versions: the release seeds the database and is killed before
+     * it closes, so committed data still sits in the WAL, as on a phone
+     * where the app was swiped away. Needs a release that uses WAL.
+     */
+    readonly walPending?: number;
+    /**
+     * Also capture a `synthesized` fixture per schema version: the release
+     * creates an empty database, then every table gets `rows` rows (default
+     * 7, so every value in the pool lands in every column) of awkward values
+     * that satisfy the schema. Above 7, key columns run out of distinct
+     * values and extra rows are dropped. The app might never
+     * write such rows, so treat their findings as leads, not proof.
+     */
+    readonly synthesize?: boolean | SynthesisOptions;
+  };
+  /** Databases captured from real installs, checked like fixtures. */
+  readonly captured?: readonly CapturedFixture[];
+  readonly schema?: {
+    /** `exact` compares normalised CREATE statements; `structural` compares columns, indexes, keys, uniqueness and CHECKs. */
+    readonly compare?: "exact" | "structural";
+  };
+  readonly expect?: {
+    /** `table.column` or `table.*` values that legitimately differ between runs (timestamps, ids). */
+    readonly volatile?: readonly string[];
+    /** Intended data changes during an upgrade: `table`, `table.column` or a sidecar's name, mapped to a reason. */
+    readonly changes?: Readonly<Record<string, string>>;
+  };
+  readonly normalizeProbe?: (output: unknown, release: Release) => unknown;
+  /**
+   * `exact` (default): old and new probe outputs must be equal. `subset`:
+   * everything the old release showed must still be there, and the new one
+   * may show more (object keys it adds are ignored), so a probe can read
+   * features as releases gain them.
+   */
+  readonly probeMatch?: "exact" | "subset";
+  readonly invariants?: readonly Invariant[];
+  /**
+   * Tag the UUIDs a release generates (crypto.randomUUID) and freeze Date
+   * (not SQLite's own datetime('now')) in release processes. Comparisons between runs that took
+   * different routes (crash recovery, step-by-step upgrades) then treat any
+   * generated id as equal to any other, and generated timestamps match. Turn
+   * it on when the app generates ids or timestamps while upgrading. Fixtures
+   * are captured without it.
+   */
+  readonly deterministic?: boolean | { readonly now?: number };
+  /** How `vanwinkle releases discover` finds releases in git history. */
+  readonly discover?: DiscoverConfig;
+  /** Where built releases are cached. Default `$XDG_CACHE_HOME/vanwinkle` or `~/.cache/vanwinkle`. */
+  readonly cacheDir?: string;
+  /** How long one release process may run, in milliseconds, before it counts as hung. Default 60 000. */
+  readonly timeoutMs?: number;
+  readonly crash?: {
+    /** In-transaction crash points sampled per transaction (they should all roll back). Default 3. */
+    readonly sampleInTransaction?: number;
+    /**
+     * At most this many crash points per fixture. Off by default. When a
+     * run has more, file operations and closes are kept first and the rest
+     * are spread evenly, and a warning reports the reduced coverage. Meant
+     * for apps that migrate in autocommit mode, where every statement is a
+     * point.
+     */
+    readonly maxPoints?: number;
+  };
+}
+
+export function defineConfig(config: Config): Config {
+  return config;
+}
+
+export interface LoadedConfig {
+  readonly config: Config;
+  readonly path: string;
+  readonly directory: string;
+  readonly database: string;
+  readonly target: Release;
+}
+
+export async function loadConfig(path: string): Promise<LoadedConfig> {
+  const absolute = resolve(path);
+  const config = await importConfig(absolute);
+  if (config.releases.length === 0) {
+    throw new Error(config.discover
+      ? `${path} has no releases yet; run vanwinkle releases discover`
+      : `${path} must list at least one release`);
+  }
+  const ids = new Set<string>();
+  let previous = -Infinity;
+  for (const release of config.releases) {
+    if (!release.module === !release.source) throw new Error(`Release ${release.id} needs exactly one of module and source`);
+    if (ids.has(release.id)) throw new Error(`Duplicate release id ${release.id}`);
+    ids.add(release.id);
+    if (!Number.isSafeInteger(release.schemaVersion) || release.schemaVersion < previous) {
+      throw new Error(`Releases must be ordered oldest first by schemaVersion (at ${release.id})`);
+    }
+    previous = release.schemaVersion;
+  }
+  const whole = (name: string, value: number | undefined, least: number) => {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < least)) throw new Error(`${name} must be a whole number of at least ${least}, got ${value}`);
+  };
+  whole("timeoutMs", config.timeoutMs, 1);
+  whole("crash.maxPoints", config.crash?.maxPoints, 1);
+  whole("crash.sampleInTransaction", config.crash?.sampleInTransaction, 0);
+  whole("fixtures.walPending", config.fixtures?.walPending, 0);
+  const target = config.target
+    ? config.releases.find((release) => release.id === config.target)
+    : config.releases.at(-1);
+  if (!target) throw new Error(`Target release ${config.target} is not in releases`);
+  return {
+    config,
+    path: absolute,
+    directory: dirname(absolute),
+    database: config.database ?? "app.sqlite",
+    target,
+  };
+}
+
+/** Imports a config file without requiring releases (for discovery). */
+export async function importConfig(absolute: string): Promise<Config> {
+  const imported = (await import(pathToFileURL(absolute).href)) as { default?: Config };
+  const config = imported.default;
+  if (!config || !Array.isArray(config.releases)) {
+    throw new Error(`${absolute} must export default defineConfig({ releases: [...], ... })`);
+  }
+  return config;
+}
+
+const built = new WeakMap<LoadedConfig, Map<string, Promise<string>>>();
+
+/**
+ * The path of the module that holds a release's database code, building it
+ * from git first when the release has a `source`. Builds are cached on disk
+ * and shared within a run, so call this in the parent process, before
+ * starting release processes.
+ */
+export function releaseModule(loaded: LoadedConfig, release: Release): Promise<string> {
+  if (release.module) {
+    return Promise.resolve(isAbsolute(release.module) ? release.module : resolve(loaded.directory, release.module));
+  }
+  let cache = built.get(loaded);
+  if (!cache) built.set(loaded, (cache = new Map()));
+  let path = cache.get(release.id);
+  if (!path) {
+    // Imported lazily: release processes load this file too and never build.
+    path = import("./materialize.ts").then(({ defaultCacheDirectory, materialize }) => {
+      const cacheDirectory = loaded.config.cacheDir ? resolve(loaded.directory, loaded.config.cacheDir) : defaultCacheDirectory();
+      return materialize(release.source!, loaded.directory, cacheDirectory);
+    });
+    cache.set(release.id, path);
+  }
+  return path;
+}
+
+export function refusalFor(loaded: LoadedConfig, release: Release): RegExp | undefined {
+  return release.refusal ?? loaded.config.refusal;
+}

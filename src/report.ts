@@ -1,0 +1,140 @@
+import { PER_FIXTURE, type CheckName, type CheckReport, type ReportedFinding } from "./check.ts";
+
+interface Group {
+  readonly finding: ReportedFinding;
+  readonly points: string[];
+}
+
+/** Crash checks repeat one problem at many points; show each problem once with where it happens. */
+export function groupFindings(findings: readonly ReportedFinding[]): Group[] {
+  const groups = new Map<string, Group>();
+  for (const finding of findings) {
+    const key = [finding.severity, finding.check, finding.fixture, finding.message].join("\u0000");
+    let group = groups.get(key);
+    if (!group) groups.set(key, (group = { finding, points: [] }));
+    if (finding.point) group.points.push(`#${finding.point.index} ${finding.point.label}`);
+  }
+  const index = (point: string) => Number(point.slice(1, point.indexOf(" ")));
+  for (const group of groups.values()) group.points.sort((a, b) => index(a) - index(b));
+  return [...groups.values()].sort((a, b) =>
+    Number(a.finding.severity === "warn") - Number(b.finding.severity === "warn") || a.finding.check.localeCompare(b.finding.check));
+}
+
+export function formatReport(report: CheckReport, options: { readonly color?: boolean; readonly repro?: boolean } = {}): string {
+  const paint = (code: number, text: string) => (options.color ? `\u001b[${code}m${text}\u001b[0m` : text);
+  const lines = [
+    `vanwinkle check · ${report.subject} · target ${report.target} · ${report.fixtures.length} fixtures (${report.fixtures.join(", ")})`,
+    `  ${report.stats.releaseRuns} release runs, ${report.stats.crashPoints} crash points, ${report.stats.distinctCrashStates} distinct crash states`,
+    "",
+  ];
+  const groups = groupFindings(report.findings);
+  for (const { finding, points } of groups) {
+    const badge = finding.severity === "fail" ? paint(31, "✗ fail") : paint(33, "! warn");
+    const [first, ...rest] = finding.message.split("\n");
+    lines.push(`${badge}  ${finding.check} · ${finding.fixture}  ${first}`);
+    for (const line of rest) lines.push(`        ${line}`);
+    if (points.length) {
+      const shown = points.slice(0, 3).join("; ");
+      lines.push(`        at ${points.length} crash point${points.length === 1 ? "" : "s"}: ${shown}${points.length > 3 ? "; ..." : ""}`);
+    }
+    if (finding.severity === "fail" && finding.check !== "fixtures" && options.repro !== false) lines.push(`        repro: vanwinkle explain ${finding.id}`);
+  }
+  const fails = report.findings.filter((f) => f.severity === "fail").length;
+  const warns = report.findings.length - fails;
+  lines.push(groups.length ? "" : report.untested.length ? paint(33, "! no failures, but some checks could not run") : paint(32, "✓ every check passed"));
+  lines.push(`${fails} failures, ${warns} warnings${report.untested.length ? `, ${report.untested.length} checks not run` : ""}`);
+  return lines.join("\n");
+}
+
+/** The machine-readable report: the check report plus a format version and a summary. */
+export function jsonReport(report: CheckReport, options: { readonly strict?: boolean } = {}) {
+  const failures = report.findings.filter((f) => f.severity === "fail").length;
+  const warnings = report.findings.length - failures;
+  return {
+    formatVersion: 1,
+    passed: failures === 0 && !(options.strict && warnings > 0),
+    summary: { failures, warnings },
+    ...report,
+  };
+}
+
+const WHOLE_RUN: Partial<Record<CheckName, string>> = { retreat: "target", "same-version": "all releases" };
+
+/**
+ * JUnit XML: one suite per check, one case per fixture (or per target for
+ * checks on the target), so passes are visible too. Failures carry every
+ * message for that case with its crash points and repro command; warnings
+ * go to system-out (failures with `strict`).
+ */
+interface TestCase {
+  readonly suite: string;
+  readonly name: string;
+  readonly findings: ReportedFinding[];
+}
+
+export function formatJUnit(report: CheckReport, options: { readonly strict?: boolean } = {}): string {
+  const cases = new Map<string, TestCase>();
+  const add = (suite: string, name: string) => {
+    const key = `${suite}\u0000${name}`;
+    if (!cases.has(key)) cases.set(key, { suite, name, findings: [] });
+    return cases.get(key)!;
+  };
+  for (const name of report.checks) {
+    if (PER_FIXTURE.includes(name)) for (const fixture of report.fixtures) add(name, fixture);
+    else if (WHOLE_RUN[name]) add(name, WHOLE_RUN[name]!);
+  }
+  for (const finding of report.findings) add(finding.check, finding.fixture).findings.push(finding);
+
+  const suites = new Map<string, TestCase[]>();
+  for (const testCase of cases.values()) suites.set(testCase.suite, [...(suites.get(testCase.suite) ?? []), testCase]);
+  const failing = (testCase: TestCase) =>
+    testCase.findings.some((f) => f.severity === "fail" || options.strict);
+  const seconds = (report.stats.durationMs / 1000).toFixed(3);
+  const total = cases.size;
+  const failed = [...cases.values()].filter(failing).length;
+  const lines = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<testsuites name="vanwinkle ${xml(report.subject)} → ${xml(report.target)}" tests="${total}" failures="${failed}" time="${seconds}">`,
+  ];
+  for (const [suite, members] of suites) {
+    lines.push(`  <testsuite name="vanwinkle.${xml(suite)}" tests="${members.length}" failures="${members.filter(failing).length}">`);
+    for (const testCase of members) {
+      const open = `    <testcase classname="vanwinkle.${xml(suite)}" name="${xml(testCase.name)}"`;
+      if (!testCase.findings.length) {
+        lines.push(skipped(report, suite, testCase.name)
+          ? `${open}>\n      <skipped message="could not run: no upgraded database to test" />\n    </testcase>`
+          : `${open} />`);
+        continue;
+      }
+      lines.push(`${open}>`);
+      const describe = (severity: "fail" | "warn") => groupFindings(testCase.findings.filter((f) => f.severity === severity)).map(({ finding, points }) =>
+        [finding.message, ...(points.length ? [`at ${points.length} crash point${points.length === 1 ? "" : "s"}: ${points.join("; ")}`] : []),
+          ...(finding.check !== "fixtures" ? [`repro: vanwinkle explain ${finding.id}`] : [])].join("\n"));
+      const fails = describe("fail");
+      const warns = describe("warn");
+      const asFailures = options.strict ? [...fails, ...warns] : fails;
+      if (asFailures.length) {
+        const first = asFailures[0]!.split("\n")[0]!;
+        lines.push(`      <failure message="${xml(first)}" type="${fails.length ? "fail" : "warn"}">${xml(asFailures.join("\n\n"))}</failure>`);
+      }
+      if (!options.strict && warns.length) lines.push(`      <system-out>${xml(warns.map((w) => `warning: ${w}`).join("\n\n"))}</system-out>`);
+      lines.push("    </testcase>");
+    }
+    lines.push("  </testsuite>");
+  }
+  lines.push("</testsuites>");
+  return `${lines.join("\n")}\n`;
+}
+
+/** Whether a check had nothing to run on, because an upgrade failed before it. */
+export function skipped(report: CheckReport, check: string, fixture: string): boolean {
+  const name = check === "retreat" ? "target" : fixture;
+  return report.untested.some((entry) => entry.check === check && entry.fixture === name);
+}
+
+function xml(text: string): string {
+  // Characters XML 1.0 cannot hold at all are dropped; the rest are escaped.
+  return text
+    .replace(/[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
