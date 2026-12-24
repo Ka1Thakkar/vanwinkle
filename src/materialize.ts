@@ -31,6 +31,7 @@ export interface GitSource {
 const BUILD_FORMAT = 1;
 
 export function defaultCacheDirectory(): string {
+  if (process.env.VANWINKLE_CACHE_DIR) return process.env.VANWINKLE_CACHE_DIR;
   return join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "vanwinkle");
 }
 

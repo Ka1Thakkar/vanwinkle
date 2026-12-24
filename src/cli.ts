@@ -1,18 +1,21 @@
 #!/usr/bin/env -S node --no-warnings
-import { mkdtempSync, rmSync } from "node:fs";
+import "./self.ts";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { check, CHECKS, parseFindingId, type CheckName } from "./check.ts";
+import { check, CHECKS, parseFindingId, type CheckName, type CheckReport } from "./check.ts";
 import { captureFixtures, verifyFixtures } from "./fixtures.ts";
 import { importConfig, loadConfig, releaseModule } from "./config.ts";
 import { discoverReleases } from "./releases.ts";
-import { formatJUnit, formatReport, jsonReport } from "./report.ts";
+import { formatJUnit, formatMarkdown, formatReport, groupFindings, jsonReport } from "./report.ts";
 
 const HELP = `vanwinkle: upgrade-path testing for apps that ship a SQLite database
 
 Usage:
   vanwinkle check [--checks a,b] [--jobs N] [--format tty|json|junit] [--strict]
+                  [--json <file>] [--junit <file>] [--summary <file>]
+                  [--keep-failures <dir>] [--keep-limit N]
   vanwinkle explain <finding-id> [--keep-private]
                                 re-run one finding and keep its databases
   vanwinkle fixtures capture
@@ -25,6 +28,11 @@ Options:
   --fixtures <dir>   fixtures directory (overrides fixtures.dir in the config)
   --checks <list>    subset of: ${CHECKS.join(", ")}
   --strict           warnings fail the run too
+  --json, --junit    check: also write that report to a file
+  --summary <file>   check: append a Markdown summary (for $GITHUB_STEP_SUMMARY)
+  --keep-failures <dir>
+                     check: re-run each distinct failure (up to --keep-limit, default 5)
+                     and keep its databases in <dir>, one directory per finding
   --keep-private     explain: keep copies of private databases too (deleted by default)
 `;
 
@@ -37,6 +45,11 @@ const { values, positionals } = parseArgs({
     jobs: { type: "string" },
     format: { type: "string", default: "tty" },
     strict: { type: "boolean", default: false },
+    json: { type: "string" },
+    junit: { type: "string" },
+    summary: { type: "string" },
+    "keep-failures": { type: "string" },
+    "keep-limit": { type: "string", default: "5" },
     "keep-private": { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
   },
@@ -103,6 +116,11 @@ async function main(): Promise<number> {
     if (values.format === "json") console.log(JSON.stringify(jsonReport(report, { strict: values.strict }), null, 2));
     else if (values.format === "junit") process.stdout.write(formatJUnit(report, { strict: values.strict }));
     else console.log(formatReport(report, { color: process.stdout.isTTY }));
+    const strict = { strict: values.strict };
+    if (values.json) writeFileSync(values.json, `${JSON.stringify(jsonReport(report, strict), null, 2)}\n`);
+    if (values.junit) writeFileSync(values.junit, formatJUnit(report, strict));
+    if (values.summary) appendFileSync(values.summary, formatMarkdown(report, strict));
+    if (values["keep-failures"]) await keepFailures(report, resolve(values["keep-failures"]), Number(values["keep-limit"]));
     const failing = report.findings.filter((f) => f.severity === "fail" || values.strict);
     return failing.length ? 1 : 0;
   }
@@ -125,6 +143,37 @@ async function main(): Promise<number> {
   }
   process.stderr.write(`Unknown command: ${positionals.join(" ")}\n\n${HELP}`);
   return 2;
+}
+
+/**
+ * Re-runs the first finding of each distinct failure and keeps its databases,
+ * so CI can upload them for `explain`-style debugging. Private subjects are
+ * never kept.
+ */
+async function keepFailures(report: CheckReport, directory: string, limit: number): Promise<void> {
+  if (!Number.isInteger(limit) || limit < 0) throw new Error(`--keep-limit must be a whole number, got ${values["keep-limit"]}`);
+  const ids = groupFindings(report.findings)
+    .filter(({ finding }) => finding.severity === "fail" && finding.check !== "fixtures")
+    .map(({ finding }) => finding.id);
+  const chosen = [...new Set(ids)].slice(0, limit);
+  if (!chosen.length) return;
+  mkdirSync(directory, { recursive: true });
+  const index: string[] = [];
+  for (const id of chosen) {
+    const name = id.replaceAll("/", "__");
+    const keep = join(directory, name);
+    mkdirSync(keep, { recursive: true });
+    process.stderr.write(`vanwinkle: keeping the databases of ${id}\n`);
+    const again = await check({ ...common, only: parseFindingId(id), keep });
+    const reproduced = again.findings.some((finding) => finding.id === id);
+    if (again.kept) index.push(`${id}  ${reproduced ? "reproduced" : "did not reproduce"}  ${name}/`);
+    else {
+      rmSync(keep, { recursive: true, force: true });
+      index.push(`${id}  not kept: the subject is private`);
+    }
+  }
+  if (ids.length > chosen.length) index.push(`(${ids.length - chosen.length} more failures not kept: raise --keep-limit)`);
+  writeFileSync(join(directory, "index.txt"), `${index.join("\n")}\n`);
 }
 
 main().then(

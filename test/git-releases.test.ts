@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { resolveCommit } from "../src/git.ts";
 import { captureFixtures, check, discoverReleases, schemaVersionIn, type DiscoverConfig } from "../src/index.ts";
 
 // A TypeScript workspace version of the notes app, committed to two
@@ -197,6 +198,14 @@ describe("releases from git history", () => {
     const crashes = failures.filter((f) => f.check === "crash");
     assert.ok(crashes.length > 0 && crashes.every((f) => /files pile up: .*\.tmp/.test(f.message)), describe);
     assert.ok(report.stats.crashPoints > 0);
+  });
+
+  it("says how to fix a shallow clone when a release's commit is missing", () => {
+    const shallow = join(root, "shallow");
+    execFileSync("git", ["clone", "-q", "--depth", "1", `file://${join(root, "b")}`, shallow]);
+    assert.equal(resolveCommit(shallow, "HEAD"), commits.bHead);
+    assert.throws(() => resolveCommit(shallow, commits.b2!), /shallow clone.*fetch-depth: 0/s);
+    assert.throws(() => resolveCommit(join(root, "b"), "0".repeat(40)), (error: Error) => !error.message.includes("shallow"));
   });
 
   it("applies patches before building, so a broken migration can be tested without committing it", async () => {

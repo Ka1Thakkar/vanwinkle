@@ -1,0 +1,158 @@
+name: vanwinkle
+description: Upgrade-path tests for apps that ship a SQLite database. Every old release's database, upgraded, crashed and reopened.
+author: Kavan Thakkar
+branding:
+  icon: database
+  color: purple
+
+inputs:
+  config:
+    description: Path to the vanwinkle config, relative to working-directory.
+    default: vanwinkle.config.ts
+  working-directory:
+    description: Directory to run vanwinkle in.
+    default: .
+  checks:
+    description: Comma-separated subset of checks to run. Empty runs every check.
+    default: ""
+  fixtures:
+    description: Fixtures directory, overriding fixtures.dir in the config.
+    default: ""
+  jobs:
+    description: Parallel child processes. Empty uses one fewer than the CPU count.
+    default: ""
+  strict:
+    description: Fail on warnings too.
+    default: "false"
+  keep-failures:
+    description: Re-run this many distinct failures and upload their databases as an artifact. 0 turns it off. Private subjects are never kept.
+    default: "5"
+  artifact-name:
+    description: Name of the artifact holding the reports and kept databases.
+    default: vanwinkle
+  retention-days:
+    description: Days to keep the artifact.
+    default: "7"
+  cache:
+    description: Cache the releases built from git history between runs.
+    default: "true"
+
+outputs:
+  passed:
+    description: '"true" when the run passed (with strict, warnings count as failures).'
+    value: ${{ steps.check.outputs.passed }}
+  failures:
+    description: Number of failures.
+    value: ${{ steps.check.outputs.failures }}
+  warnings:
+    description: Number of warnings.
+    value: ${{ steps.check.outputs.warnings }}
+  report:
+    description: Path to the JSON report (formatVersion 1).
+    value: ${{ steps.check.outputs.report }}
+  junit:
+    description: Path to the JUnit XML report.
+    value: ${{ steps.check.outputs.junit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the Node version
+      id: node
+      shell: bash
+      run: |
+        if command -v node >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)'; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Node 24
+      if: steps.node.outputs.ok != 'true'
+      uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        package-manager-cache: false
+
+    - name: Install vanwinkle
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: npm ci --omit=dev --no-audit --no-fund
+
+    # Builds are named by a hash of everything that went into them, so any
+    # earlier cache is safe to reuse. The save key is a hash of those names:
+    # the exact key below never exists, and restore-keys finds the newest.
+    - name: Restore release builds
+      id: cache
+      if: inputs.cache == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/vanwinkle-cache/builds
+        key: vanwinkle-builds-${{ runner.os }}-newest
+        restore-keys: vanwinkle-builds-${{ runner.os }}-
+
+    - name: Run vanwinkle check
+      id: check
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        VANWINKLE_CACHE_DIR: ${{ runner.temp }}/vanwinkle-cache
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_CHECKS: ${{ inputs.checks }}
+        INPUT_FIXTURES: ${{ inputs.fixtures }}
+        INPUT_JOBS: ${{ inputs.jobs }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_KEEP: ${{ inputs.keep-failures }}
+        CLI: ${{ github.action_path }}/src/cli.ts
+      run: |
+        out="$RUNNER_TEMP/vanwinkle"
+        rm -rf "$out" && mkdir -p "$out"
+        args=(check --config "$INPUT_CONFIG" --json "$out/report.json" --junit "$out/junit.xml" --summary "$GITHUB_STEP_SUMMARY")
+        [ -n "$INPUT_CHECKS" ] && args+=(--checks "$INPUT_CHECKS")
+        [ -n "$INPUT_FIXTURES" ] && args+=(--fixtures "$INPUT_FIXTURES")
+        [ -n "$INPUT_JOBS" ] && args+=(--jobs "$INPUT_JOBS")
+        [ "$INPUT_STRICT" = "true" ] && args+=(--strict)
+        [ "$INPUT_KEEP" != "0" ] && args+=(--keep-failures "$out/failures" --keep-limit "$INPUT_KEEP")
+        set +e
+        node --no-warnings "$CLI" "${args[@]}"
+        code=$?
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ -f "$out/report.json" ]; then
+          node -e '
+            const report = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+            console.log(`passed=${report.passed}\nfailures=${report.summary.failures}\nwarnings=${report.summary.warnings}`);
+          ' "$out/report.json" >> "$GITHUB_OUTPUT"
+          echo "report=$out/report.json" >> "$GITHUB_OUTPUT"
+          echo "junit=$out/junit.xml" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -d "$VANWINKLE_CACHE_DIR/builds" ]; then
+          echo "builds=$(ls "$VANWINKLE_CACHE_DIR/builds" | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Save release builds
+      if: inputs.cache == 'true' && steps.check.outputs.builds != '' && steps.cache.outputs.cache-matched-key != format('vanwinkle-builds-{0}-{1}', runner.os, steps.check.outputs.builds)
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/vanwinkle-cache/builds
+        key: vanwinkle-builds-${{ runner.os }}-${{ steps.check.outputs.builds }}
+
+    - name: Upload reports and kept databases
+      if: always() && steps.check.outputs.report != '' && steps.check.outputs.passed != 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ runner.temp }}/vanwinkle
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: ignore
+
+    - name: Fail when vanwinkle failed
+      if: steps.check.outputs.exit-code != '0'
+      shell: bash
+      env:
+        CODE: ${{ steps.check.outputs.exit-code }}
+      run: |
+        if [ "$CODE" = "2" ]; then echo "::error title=vanwinkle::vanwinkle could not run; see the step above"; fi
+        exit "$CODE"
