@@ -43,6 +43,7 @@ export function formatReport(report: CheckReport, options: { readonly color?: bo
   const warns = report.findings.length - fails;
   lines.push(groups.length ? "" : report.untested.length ? paint(33, "! no failures, but some checks could not run") : paint(32, "✓ every check passed"));
   lines.push(`${fails} failures, ${warns} warnings${report.untested.length ? `, ${report.untested.length} checks not run` : ""}`);
+  for (const reason of reasons(report)) lines.push(`  not run: ${reason}`);
   return lines.join("\n");
 }
 
@@ -101,8 +102,9 @@ export function formatJUnit(report: CheckReport, options: { readonly strict?: bo
     for (const testCase of members) {
       const open = `    <testcase classname="vanwinkle.${xml(suite)}" name="${xml(testCase.name)}"`;
       if (!testCase.findings.length) {
-        lines.push(skipped(report, suite, testCase.name)
-          ? `${open}>\n      <skipped message="could not run: no upgraded database to test" />\n    </testcase>`
+        const reason = skipped(report, suite, testCase.name);
+        lines.push(reason
+          ? `${open}>\n      <skipped message="could not run: ${xml(reason)}" />\n    </testcase>`
           : `${open} />`);
         continue;
       }
@@ -126,11 +128,13 @@ export function formatJUnit(report: CheckReport, options: { readonly strict?: bo
   return `${lines.join("\n")}\n`;
 }
 
-/** Whether a check had nothing to run on, because an upgrade failed before it. */
-export function skipped(report: CheckReport, check: string, fixture: string): boolean {
+/** Why a check did not run on a fixture, if it did not. */
+export function skipped(report: CheckReport, check: string, fixture: string): string | undefined {
   const name = check === "retreat" ? "target" : fixture;
-  return report.untested.some((entry) => entry.check === check && entry.fixture === name);
+  return report.untested.find((entry) => entry.check === check && entry.fixture === name)?.reason;
 }
+
+const reasons = (report: CheckReport) => [...new Set(report.untested.map((entry) => entry.reason))];
 
 /** Room for the details lists: GitHub rejects a job summary over 1 MiB. */
 const SUMMARY_GROUPS = 50;
@@ -161,7 +165,7 @@ export function formatMarkdown(report: CheckReport, options: { readonly strict?:
       lines.push(`| ${md(fixture)}${matching("fixtures", fixture).length ? " ❌" : ""} | ${cells.join(" | ")} |`);
     }
     lines.push("");
-    if (report.untested.length) lines.push("– not run: no upgraded database to test.", "");
+    if (report.untested.length) lines.push(`– not run: ${reasons(report).join("; ")}.`, "");
   }
   const whole = report.checks.filter((name) => WHOLE_RUN[name]).map((name) => `${name} (${WHOLE_RUN[name]}) ${skipped(report, name, "target") ? "–" : cell(matching(name))}`);
   if (whole.length) lines.push(whole.join(" · "), "");

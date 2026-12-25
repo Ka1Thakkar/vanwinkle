@@ -6,6 +6,7 @@ import { releasePath, trackedDirectory } from "./cleanup.ts";
 import type { CapturedFixture, LoadedConfig } from "./config.ts";
 import { sha256File } from "./files.ts";
 import { installFixture, type FixtureEntry } from "./fixtures.ts";
+import { schemaVersionOf } from "./sqlite/inspect.ts";
 
 /** One database to upgrade: a frozen fixture or a captured real one. */
 export interface UpgradeSubject {
@@ -82,9 +83,9 @@ export function capturedSubject(loaded: LoadedConfig, captured: CapturedFixture)
   } else {
     before = fingerprints();
     if (captured.sha256 && sha256File(path) !== captured.sha256) problems.push(`${captured.path} does not match its pinned sha256`);
-    const userVersion = readUserVersion(path);
-    if (release && userVersion !== release.schemaVersion) {
-      problems.push(`${captured.path} is at schema ${userVersion}, but ${release.id} writes schema ${release.schemaVersion}`);
+    const version = readVersion(path, loaded.config.migrations?.version);
+    if (release && version !== release.schemaVersion) {
+      problems.push(`${captured.path} is at schema ${version}, but ${release.id} writes schema ${release.schemaVersion}`);
     }
     for (const [name, source] of sidecars) if (!existsSync(source)) problems.push(`sidecar ${name}: ${source} does not exist`);
   }
@@ -118,12 +119,12 @@ export function capturedSubject(loaded: LoadedConfig, captured: CapturedFixture)
   };
 }
 
-function readUserVersion(path: string): number {
+function readVersion(path: string, query?: string): number {
   const staging = trackedDirectory(join(tmpdir(), "vanwinkle-captured-"));
   try {
     const db = new DatabaseSync(copySource(path, staging, "copy.sqlite"));
     try {
-      return Number((db.prepare("PRAGMA user_version").get() as { user_version: number | bigint }).user_version);
+      return schemaVersionOf(db, query);
     } finally {
       db.close();
     }

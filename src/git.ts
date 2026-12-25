@@ -67,6 +67,16 @@ export function showFile(repo: string, commit: string, path: string): string | u
   }
 }
 
+/** The files under `folder` at a commit, by path inside it and blob hash. */
+export function showFolder(repo: string, commit: string, folder: string): { files: ReadonlyMap<string, string>; read(path: string): string | undefined } {
+  const entries = git(repo, ["ls-tree", "-r", "-z", "--full-tree", commit, "--", folder]).toString().split("\0").filter(Boolean);
+  const files = new Map(entries.map((entry) => {
+    const [info, path] = [entry.slice(0, entry.indexOf("\t")), entry.slice(entry.indexOf("\t") + 1)];
+    return [path.slice(folder.length + 1), info.split(" ")[2]!] as const;
+  }));
+  return { files, read: (path) => showFile(repo, commit, `${folder}/${path}`) };
+}
+
 /** Writes the tree of `commit` (optionally only `paths`) into an existing empty directory. */
 export function archiveTree(repo: string, commit: string, directory: string, paths: readonly string[] = []): void {
   const tar = git(repo, ["archive", "--format=tar", commit, ...(paths.length ? ["--", ...paths] : [])]);

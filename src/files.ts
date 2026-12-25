@@ -173,7 +173,7 @@ export class UnreadableDatabase extends Error {}
  * Reads a database directory's state without touching it: the directory is
  * copied first, so recovering a hot journal or creating `-shm` happens on the copy.
  */
-export function stateOf(directory: string, database: string): DatabaseState {
+export function stateOf(directory: string, database: string, version?: string): DatabaseState {
   if (!existsSync(join(directory, database))) throw new UnreadableDatabase(`${database} does not exist`);
   const temporary = new Scratch();
   const copy = temporary.copy(directory, "inspect");
@@ -182,7 +182,7 @@ export function stateOf(directory: string, database: string): DatabaseState {
       const path = join(copy, database + suffix);
       if (existsSync(path)) chmodSync(path, 0o600);
     }
-    return readState(join(copy, database), { readOnly: false });
+    return readState(join(copy, database), { readOnly: false, version });
   } catch (error) {
     throw new UnreadableDatabase((error as Error).message);
   } finally {

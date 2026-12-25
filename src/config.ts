@@ -1,5 +1,7 @@
-import { dirname, isAbsolute, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import type { MigrationFormat } from "./migrations.ts";
 import type { GitSource } from "./materialize.ts";
 import type { DiscoverConfig } from "./releases.ts";
 import type { SynthesisOptions } from "./synthesize.ts";
@@ -11,8 +13,15 @@ export interface Release {
   readonly schemaVersion: number;
   /** Module that holds this release's database code, relative to the config file. */
   readonly module?: string;
-  /** Build this release from a git commit instead (see `gitReleases`). Exactly one of `module` and `source`. */
+  /** Take this release from a git commit instead (see `gitReleases`). Not together with `module`. */
   readonly source?: GitSource;
+  /**
+   * This release's files. With the command runtime, the directory its
+   * commands run in, relative to the config file (default: the config file's
+   * directory). For a release from git, its checkout. The node runtime sets it
+   * to the directory that holds the module, and any `assets` beside it.
+   */
+  readonly directory?: string;
   /** Free-form data handed to the runtime, for example build options. */
   readonly options?: unknown;
   /** How this release refuses a database it is too old for. Overrides `Config.refusal`. */
@@ -33,7 +42,38 @@ export interface Runtime<Module = any, Handle = any> {
   seed?(handle: Handle, release: Release, module: Module): void | Promise<void>;
   /** An app-level read; old and new outputs must match after `normalizeProbe`. */
   probe?(handle: Handle, release: Release, module: Module): unknown;
+  readonly command?: undefined;
 }
+
+/** A program and its arguments, started without a shell. */
+export type Command = readonly string[] | ((release: Release) => readonly string[]);
+
+/**
+ * Drives releases through commands, for apps in any language. Each command
+ * runs in the release's directory. `{db}` in an argument becomes the
+ * database's path, `{release}` the release id, `{version}` its schema
+ * version, `{directory}` the release's directory and `{config}` the config
+ * file's; the same values are in the environment as `VANWINKLE_DB` and so on.
+ *
+ * Exit code 0 means it worked. Any other is a failure, unless the release
+ * refused the database: its output matches `refusal`, or, when the config
+ * has no `refusal`, it exits with code 64.
+ */
+export interface CommandRuntime {
+  readonly command: {
+    /** Opens the database as the app does on start, migrates it, and exits. */
+    readonly open: Command;
+    /** Writes representative data, for fixtures. Runs after `open`. */
+    readonly seed?: Command;
+    /** Prints what the app reads as one JSON value on stdout; see `Runtime.probe`. Runs on a copy, after `open`. */
+    readonly probe?: Command;
+    /** Prepares a release from git once, such as `["npm", "ci"]`; the result is cached. */
+    readonly build?: Command;
+    readonly env?: Readonly<Record<string, string>>;
+  };
+}
+
+export const isCommandRuntime = (runtime: Runtime | CommandRuntime): runtime is CommandRuntime => runtime.command !== undefined;
 
 /**
  * A database captured from a real install, such as a copy of your own
@@ -78,7 +118,10 @@ export interface Config {
   readonly releases: readonly Release[];
   /** Release id to upgrade to. Default: the last release. */
   readonly target?: string;
-  readonly runtime: Runtime;
+  /** How to drive the releases: functions that call a JavaScript module, or commands. */
+  readonly runtime: Runtime | CommandRuntime;
+  /** For a migration tool that does not keep the schema version in `user_version`, such as `drizzle()`. */
+  readonly migrations?: MigrationFormat;
   /** How releases refuse a newer database. */
   readonly refusal?: RegExp;
   readonly fixtures?: {
@@ -160,6 +203,8 @@ export interface LoadedConfig {
   readonly directory: string;
   readonly database: string;
   readonly target: Release;
+  /** The config's `expect`, with what its migration tool adds. */
+  readonly expect: { readonly volatile: readonly string[]; readonly changes: Readonly<Record<string, string>> };
 }
 
 export async function loadConfig(path: string): Promise<LoadedConfig> {
@@ -170,10 +215,21 @@ export async function loadConfig(path: string): Promise<LoadedConfig> {
       ? `${path} has no releases yet; run vanwinkle releases discover`
       : `${path} must list at least one release`);
   }
+  const commands = isCommandRuntime(config.runtime);
+  if (commands) {
+    if (config.deterministic) throw new Error("deterministic needs the node runtime; with commands, list generated columns in expect.volatile");
+    if (config.fixtures?.walPending) throw new Error("fixtures.walPending needs the node runtime: vanwinkle cannot stop a command before it closes the database");
+  }
   const ids = new Set<string>();
   let previous = -Infinity;
   for (const release of config.releases) {
-    if (!release.module === !release.source) throw new Error(`Release ${release.id} needs exactly one of module and source`);
+    if (commands) {
+      if (release.module) throw new Error(`Release ${release.id} has a module, but the command runtime runs commands; use directory or source`);
+    } else {
+      if (!release.module === !release.source) throw new Error(`Release ${release.id} needs exactly one of module and source`);
+      if (release.source && !release.source.entry) throw new Error(`Release ${release.id} needs source.entry, the module with its database code`);
+    }
+    if (release.directory && (release.source || !commands)) throw new Error(`Release ${release.id}: directory is only for the command runtime, without source`);
     if (ids.has(release.id)) throw new Error(`Duplicate release id ${release.id}`);
     ids.add(release.id);
     if (!Number.isSafeInteger(release.schemaVersion) || release.schemaVersion < previous) {
@@ -198,6 +254,10 @@ export async function loadConfig(path: string): Promise<LoadedConfig> {
     directory: dirname(absolute),
     database: config.database ?? "app.sqlite",
     target,
+    expect: {
+      volatile: [...(config.expect?.volatile ?? []), ...(config.migrations?.volatile ?? [])],
+      changes: { ...(config.migrations ? { [config.migrations.table]: `${config.migrations.name} records applied migrations there` } : {}), ...config.expect?.changes },
+    },
   };
 }
 
@@ -211,30 +271,44 @@ export async function importConfig(absolute: string): Promise<Config> {
   return config;
 }
 
-const built = new WeakMap<LoadedConfig, Map<string, Promise<string>>>();
+export interface PreparedRelease {
+  /** The module with its database code; undefined with the command runtime. */
+  readonly module?: string;
+  readonly directory: string;
+}
+
+const prepared = new WeakMap<LoadedConfig, Map<string, Promise<PreparedRelease>>>();
 
 /**
- * The path of the module that holds a release's database code, building it
- * from git first when the release has a `source`. Builds are cached on disk
- * and shared within a run, so call this in the parent process, before
- * starting release processes.
+ * Makes a release ready to run, building it from git first when it has a
+ * `source`. Builds are cached on disk and shared within a run, so call this
+ * in the parent process, before starting release processes.
  */
-export function releaseModule(loaded: LoadedConfig, release: Release): Promise<string> {
+export function prepareRelease(loaded: LoadedConfig, release: Release): Promise<PreparedRelease> {
+  let cache = prepared.get(loaded);
+  if (!cache) prepared.set(loaded, (cache = new Map()));
+  let result = cache.get(release.id);
+  if (!result) cache.set(release.id, (result = prepare(loaded, release)));
+  return result;
+}
+
+async function prepare(loaded: LoadedConfig, release: Release): Promise<PreparedRelease> {
+  const { runtime, cacheDir } = loaded.config;
   if (release.module) {
-    return Promise.resolve(isAbsolute(release.module) ? release.module : resolve(loaded.directory, release.module));
+    const module = resolve(loaded.directory, release.module);
+    return { module, directory: dirname(module) };
   }
-  let cache = built.get(loaded);
-  if (!cache) built.set(loaded, (cache = new Map()));
-  let path = cache.get(release.id);
-  if (!path) {
-    // Imported lazily: release processes load this file too and never build.
-    path = import("./materialize.ts").then(({ defaultCacheDirectory, materialize }) => {
-      const cacheDirectory = loaded.config.cacheDir ? resolve(loaded.directory, loaded.config.cacheDir) : defaultCacheDirectory();
-      return materialize(release.source!, loaded.directory, cacheDirectory);
-    });
-    cache.set(release.id, path);
+  if (!release.source) {
+    const directory = resolve(loaded.directory, release.directory ?? ".");
+    if (!existsSync(directory)) throw new Error(`Release ${release.id}: ${directory} does not exist`);
+    return { directory };
   }
-  return path;
+  // Imported lazily: release processes load this file too and never build.
+  const { checkOut, defaultCacheDirectory, materialize } = await import("./materialize.ts");
+  const cacheDirectory = cacheDir ? resolve(loaded.directory, cacheDir) : defaultCacheDirectory();
+  if (isCommandRuntime(runtime)) return { directory: await checkOut(loaded.directory, release, runtime, cacheDirectory) };
+  const module = await materialize(release.source, loaded.directory, cacheDirectory);
+  return { module, directory: dirname(module) };
 }
 
 export function refusalFor(loaded: LoadedConfig, release: Release): RegExp | undefined {

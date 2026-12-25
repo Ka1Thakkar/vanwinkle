@@ -23,6 +23,7 @@
 import fs from "node:fs";
 import { basename, resolve, sep } from "node:path";
 import sqlite from "node:sqlite";
+import { killSelf } from "./kill.ts";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { pragmaWrite, splitStatements, statementLabel } from "../sqlite/sql.ts";
@@ -96,7 +97,7 @@ export function installCrashInstrumentation(
     if (mode.mode === "kill" && next.index === mode.at) {
       paused++;
       onKill(next);
-      process.kill(process.pid, "SIGKILL");
+      killSelf();
     }
     events.push(next);
     sink.onEvent?.(next);

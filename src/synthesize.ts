@@ -211,14 +211,14 @@ export function hintsFor(sources: readonly string[], column: string): SQLInputVa
   return [...new Map(values.map((value) => [typeof value === "bigint" ? `${value}n` : JSON.stringify(value), value])).values()];
 }
 
-export function synthesizeRows(path: string, options: SynthesisOptions = {}): SynthesisResult {
+export function synthesizeRows(path: string, options: SynthesisOptions = {}, leave: readonly string[] = []): SynthesisResult {
   const rowsPerTable = options.rows ?? 7;
   const db = new DatabaseSync(path);
   const rows: Record<string, number> = {};
   const skipped: Record<string, string> = {};
   try {
     db.exec("PRAGMA foreign_keys = ON");
-    const pending = tables(db);
+    const pending = tables(db).filter((table) => !leave.includes(table.name));
     const done = new Set<string>();
     // Parents first. A table waits while a NOT NULL key's parent has no rows yet; cycles resolve through nullable keys.
     let progress = true;

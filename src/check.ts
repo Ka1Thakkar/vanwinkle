@@ -4,16 +4,16 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
-import { loadConfig, releaseModule, type LoadedConfig, type Release } from "./config.ts";
+import { isCommandRuntime, loadConfig, type LoadedConfig, type Release } from "./config.ts";
 import type { CrashEvent } from "./crash/instrument.ts";
 import { stableLabel } from "./crash/instrument.ts";
 import { appFiles, compareSidecars, extraFiles, hashDirectory, Scratch, sha256File, stateOf, UnreadableDatabase, type SidecarOptions } from "./files.ts";
 import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures } from "./fixtures.ts";
 import { capturedSubject, fixtureSubject, type UpgradeSubject } from "./subjects.ts";
 import { plainValue } from "./plain.ts";
-import { DEFAULT_TIMEOUT_MS, runChild, mapLimit, type ChildOutcome } from "./runtime/node.ts";
+import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
+import { runRelease, type RunOptions } from "./runtime/run.ts";
 import { GENERATED_UUID } from "./runtime/determinism.ts";
-import type { ChildJob } from "./runtime/protocol.ts";
 import { compareStates, healthProblems, missingFunction, registerStandIns, type CompareOptions, type DatabaseState } from "./sqlite/inspect.ts";
 
 export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash"] as const;
@@ -69,12 +69,21 @@ export interface CheckReport {
   readonly checks: readonly CheckName[];
   readonly findings: readonly ReportedFinding[];
   /** Checks that could not run, such as every check on a fixture the target failed to open. Not passes. */
-  readonly untested: readonly { readonly check: CheckName; readonly fixture: string }[];
+  readonly untested: readonly Untested[];
   /** `crashPoints` counts the points where a crash really happened. */
   readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number; durationMs: number };
   /** With `keep`: where the databases were kept, or null when they were private and deleted. */
   readonly kept?: string | null;
 }
+
+export interface Untested {
+  readonly check: CheckName;
+  readonly fixture: string;
+  readonly reason: string;
+}
+
+const NO_DATABASE = "no upgraded database to test";
+const NO_CRASH = "the command runtime cannot stop a release partway";
 
 export interface CheckOptions {
   readonly configPath: string;
@@ -98,7 +107,7 @@ interface Context {
   readonly only?: FindingTarget;
   /** Files that belong to the database, by name. */
   readonly sidecars: readonly string[];
-  readonly untested: { check: CheckName; fixture: string }[];
+  readonly untested: Untested[];
   readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number };
 }
 
@@ -106,6 +115,9 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   const started = performance.now();
   if (options.jobs !== undefined && (!Number.isInteger(options.jobs) || options.jobs < 1)) throw new Error(`jobs must be a whole number above 0, got ${options.jobs}`);
   const loaded = await loadConfig(options.configPath);
+  const commands = isCommandRuntime(loaded.config.runtime);
+  // Left out quietly when every check runs, but asking for it by name must not pass.
+  if (commands && (options.only?.check === "crash" || options.checks?.includes("crash"))) throw new Error(`The crash check needs the node runtime: ${NO_CRASH}`);
   const directory = fixturesDirectory(loaded, options.fixturesDir);
   const context: Context = {
     loaded,
@@ -146,7 +158,11 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
         context.findings.push({ check: "fixtures", severity: "fail", fixture: fixture.id, message: `SQLite cannot read it: ${error.message}` });
       }
       if (golden) upgraded.push({ fixture, golden });
-      else for (const check of PER_FIXTURE) if (check !== "upgrade" && context.enabled.has(check)) context.untested.push({ check, fixture: fixture.id });
+      for (const check of PER_FIXTURE) {
+        if (check === "upgrade" || !context.enabled.has(check)) continue;
+        const reason = commands && check === "crash" ? NO_CRASH : golden ? undefined : NO_DATABASE;
+        if (reason) context.untested.push({ check, fixture: fixture.id, reason });
+      }
     }
     // Only databases that actually went through migrations say anything about them.
     const migrated = upgraded.filter(({ fixture }) => fixture.schemaVersion < loaded.target.schemaVersion);
@@ -156,7 +172,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     const newest = (shareable.filter(({ fixture }) => fixture.schemaVersion < loaded.target.schemaVersion).at(-1) ?? shareable.at(-1))?.golden;
     if (context.enabled.has("retreat")) {
       if (newest) await checkRetreat(context, newest);
-      else context.untested.push({ check: "retreat", fixture: "target" });
+      else context.untested.push({ check: "retreat", fixture: "target", reason: NO_DATABASE });
     }
     if (context.enabled.has("same-version")) await checkSameVersion(context);
   } finally {
@@ -185,17 +201,9 @@ function releaseById(loaded: LoadedConfig, id: string): Release {
   return release;
 }
 
-async function open(context: Context, release: Release, directory: string, extra: Partial<ChildJob> = {}): Promise<ChildOutcome> {
+async function open(context: Context, release: Release, directory: string, options: RunOptions = {}): Promise<ChildOutcome> {
   context.stats.releaseRuns++;
-  return runChild({
-    configPath: context.loaded.path,
-    releaseId: release.id,
-    modulePath: await releaseModule(context.loaded, release),
-    dbPath: join(directory, context.loaded.database),
-    workDir: directory,
-    op: "open",
-    ...extra,
-  }, context.loaded.config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  return runRelease(context.loaded, release, directory, options);
 }
 
 /**
@@ -210,7 +218,7 @@ const describe = (outcome: ChildOutcome, hidden = false) => {
   return `${status} (message hidden: private data; digest ${createHash("sha256").update(message).digest("hex").slice(0, 12)})`;
 };
 
-const state = (context: Context, directory: string) => stateOf(directory, context.loaded.database);
+const state = (context: Context, directory: string) => stateOf(directory, context.loaded.database, context.loaded.config.migrations?.version);
 
 /** The state after a step, or undefined with a report when SQLite cannot read what the step left. */
 function stateOr(context: Context, directory: string, unreadable: (why: string) => void): DatabaseState | undefined {
@@ -267,7 +275,7 @@ function pointLabel(context: Context, point: CrashEvent, hidden: boolean): strin
   return redactPrivate(label);
 }
 
-const volatile = (context: Context) => context.loaded.config.expect?.volatile ?? [];
+const volatile = (context: Context) => context.loaded.expect.volatile;
 
 /** For comparing two runs that took different routes: generated ids count as equal. */
 const acrossRuns = (context: Context) => ({
@@ -301,11 +309,14 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   if (enabled.has("upgrade")) {
     const warn = (message: string) => findings.push({ check: "upgrade", severity: "warn", fixture: fixture.id, message });
     if (upgraded.result.lingering) {
-      warn(`${target.id} still had work running 5 s after runtime.close, so it was cut off; what that work does is not tested`);
+      warn(`${target.id} still had work running 5 s after ${isCommandRuntime(loaded.config.runtime) ? "its command ended" : "runtime.close"}, so it was cut off; what that work does is not tested`);
     }
     if (after.unchecked.length) warn(`integrity and invariants are only partly checked: the schema needs the app's own ${after.unchecked.join(", ")}`);
-    if (after.pragmas.userVersion !== target.schemaVersion) {
-      fail("upgrade", `user_version is ${after.pragmas.userVersion} after upgrading, expected ${target.schemaVersion}`);
+    if (after.version !== target.schemaVersion) {
+      const { migrations } = loaded.config;
+      fail("upgrade", migrations
+        ? `${migrations.table} records schema version ${after.version} after upgrading, expected ${target.schemaVersion}; did ${migrations.name} skip a migration?`
+        : `user_version is ${after.version} after upgrading, expected ${target.schemaVersion}`);
     }
     for (const problem of healthProblems(after)) fail("upgrade", problem);
     // An invariant the fixture already breaks says nothing about the upgrade, unless the upgrade makes it worse.
@@ -327,11 +338,12 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   }
 
   if (enabled.has("preservation")) {
-    const changes = [...Object.keys(loaded.config.expect?.changes ?? {}), ...fixture.changes];
+    const changes = [...Object.keys(loaded.expect.changes), ...fixture.changes];
     for (const difference of differencesBetween(context, atBase, atGolden, { schema: false, volatile: volatile(context), ignore: changes, mayAppear: true })) {
       fail("preservation", difference);
     }
-    if (loaded.config.runtime.probe) {
+    const { runtime } = loaded.config;
+    if (isCommandRuntime(runtime) ? runtime.command.probe : runtime.probe) {
       const original = await open(context, fixtureRelease, context.scratch.copy(base, "probe"), { probe: true });
       if (original.result.status !== "ok") fail("preservation", `${fixtureRelease.id} could not read its own fixture: ${why(original)}`);
       else {
@@ -388,7 +400,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
     }
   }
 
-  if (enabled.has("crash")) await checkCrashes(context, fixture, fixtureRelease, atBase, atGolden);
+  if (enabled.has("crash") && !isCommandRuntime(loaded.config.runtime)) await checkCrashes(context, fixture, fixtureRelease, atBase, atGolden);
   return golden;
 }
 
@@ -463,7 +475,7 @@ async function checkFreshEquivalence(context: Context, migrated: readonly { fixt
   const schema = loaded.config.schema?.compare ?? "exact";
   const freshState = state(context, fresh);
   for (const { fixture, golden } of migrated) {
-    for (const difference of compareStates(freshState, state(context, golden), { schema, data: false })) {
+    for (const difference of compareStates(freshState, state(context, golden), { schema, data: false, ignore: loaded.config.migrations ? [loaded.config.migrations.table] : [] })) {
       fail(fixture.id, `the upgraded database differs from a fresh install: ${difference}`);
     }
   }
@@ -599,7 +611,7 @@ async function checkCrashes(
   // A safety net: an upgrade that changes the database without one recorded write was not seen at all.
   const writes = record.result.events.some((event) => event.kind === "sql" || event.kind === "run" || event.files?.includes(`/${loaded.database}`));
   if (!writes && compareStates(original.state, golden.state).length) {
-    add("fail", "the upgrade changed the database, but vanwinkle saw no write, so it cannot crash it there (does another process do the writing?)");
+    add("fail", "the upgrade changed the database, but vanwinkle saw no write, so it cannot crash it there (does another process or another SQLite library do the writing?)");
   }
   const selected = selectCrashPoints(record.result.events, loaded.config.crash?.sampleInTransaction ?? 3);
   const max = loaded.config.crash?.maxPoints;
@@ -672,7 +684,12 @@ async function checkCrashes(
     } else if (retreat.result.status === "ok") {
       const now = stateOr(context, retreated, (problem) => add("fail", `after ${fixtureRelease.id} opened the crashed database, ${problem}`, point));
       if (baselineState && now) {
-        for (const difference of differencesBetween(context, { directory: retreatBaseline, state: baselineState }, { directory: retreated, state: now }, acrossRuns(context))) {
+        // A release declared to open newer databases may find the finished upgrade: then only its own data has to be there.
+        const newer = fixtureRelease.opensNewer && now.version > fixtureRelease.schemaVersion;
+        const options = newer
+          ? { ...acrossRuns(context), schema: false as const, ignore: [...Object.keys(loaded.expect.changes), ...fixture.changes], mayAppear: true }
+          : { ...acrossRuns(context), ignore: loaded.config.migrations ? [loaded.config.migrations.table] : [] };
+        for (const difference of differencesBetween(context, { directory: retreatBaseline, state: baselineState }, { directory: retreated, state: now }, options)) {
           add("fail", `${fixtureRelease.id} opened the crashed database but sees different data: ${difference}`, point);
         }
       }

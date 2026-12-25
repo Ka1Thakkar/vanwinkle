@@ -4,6 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 /** Everything vanwinkle compares about one database, read without changing it. */
 export interface DatabaseState {
   readonly pragmas: { readonly userVersion: number; readonly applicationId: number };
+  /** The schema version: `user_version`, or what the `version` query of `readState` returned. */
+  readonly version: number;
   /** Normalised `sqlite_schema` rows, keyed by `type name`. */
   readonly objects: Readonly<Record<string, ObjectInfo>>;
   readonly tables: Readonly<Record<string, TableInfo>>;
@@ -71,13 +73,13 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex").sl
  * They get stand-ins here, enough to read every table; what depends on their
  * results is listed in `unchecked`.
  */
-export function readState(path: string, options: { readonly readOnly?: boolean } = {}): DatabaseState {
+export function readState(path: string, options: { readonly readOnly?: boolean; readonly version?: string } = {}): DatabaseState {
   const functions: string[] = [];
   for (;;) {
     const db = new DatabaseSync(path, { readOnly: options.readOnly ?? true });
     try {
       registerStandIns(db, functions);
-      return readOpen(db, functions);
+      return readOpen(db, functions, options.version);
     } catch (error) {
       const missing = missingFunction(error);
       if (!missing || functions.includes(missing)) throw error;
@@ -96,7 +98,7 @@ export function registerStandIns(db: DatabaseSync, functions: readonly string[])
   for (const name of functions) db.function(name, { varargs: true, deterministic: true }, () => null);
 }
 
-function readOpen(db: DatabaseSync, functions: readonly string[]): DatabaseState {
+function readOpen(db: DatabaseSync, functions: readonly string[], version?: string): DatabaseState {
   const unchecked = functions.map((name) => `function ${name}()`);
   /** Runs a check that needs every collation the schema names; undefined when the app's own is missing. */
   const withCollations = <T>(read: () => T): T | undefined => {
@@ -139,7 +141,19 @@ function readOpen(db: DatabaseSync, functions: readonly string[]): DatabaseState
     statement.setReadBigInts(true);
     for (const { name, seq } of statement.all() as { name: string; seq: bigint | null }[]) sequences[name] = BigInt(seq ?? 0);
   }
-  return { pragmas, objects, tables, integrity, foreignKeyViolations, sequences, unchecked };
+  return { pragmas, version: schemaVersionOf(db, version), objects, tables, integrity, foreignKeyViolations, sequences, unchecked };
+}
+
+/** A database's schema version: `user_version`, or what a `MigrationFormat.version` query returns. */
+export function schemaVersionOf(db: DatabaseSync, query = "PRAGMA user_version"): number {
+  let row: Record<string, unknown> | undefined;
+  try {
+    row = db.prepare(query).get();
+  } catch (error) {
+    if (/^no such table/.test((error as Error).message)) return 0;
+    throw error;
+  }
+  return Number(row && Object.values(row)[0]) || 0;
 }
 
 function structureOf(db: DatabaseSync, type: string, name: string, sql: string | null): string {

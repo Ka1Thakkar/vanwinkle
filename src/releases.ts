@@ -2,8 +2,9 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Release } from "./config.ts";
-import { commitInfo, commitsTouching, resolveCommit, showFile, type CommitInfo } from "./git.ts";
+import { commitInfo, commitsTouching, resolveCommit, showFile, showFolder, type CommitInfo } from "./git.ts";
 import type { GitSource } from "./materialize.ts";
+import type { MigrationFormat } from "./migrations.ts";
 
 /**
  * Finds releases in git history for subjects without release tags: for each
@@ -21,8 +22,11 @@ export interface DiscoverConfig {
     /** Overrides the top-level `firstParent` for this history. */
     readonly firstParent?: boolean;
   }[];
-  /** The file whose history defines the schema versions, relative to the repository root. */
-  readonly file: string;
+  /**
+   * The file whose history defines the schema versions, relative to the
+   * repository root. Not needed with `Config.migrations`, which names a folder.
+   */
+  readonly file?: string;
   /** Reads the schema version from the file: the largest first capture group. Default `version: N`. */
   readonly pattern?: RegExp;
   /**
@@ -77,7 +81,18 @@ export function schemaVersionIn(text: string, pattern: RegExp = DEFAULT_PATTERN)
   return max;
 }
 
-export function discoverReleases(discover: DiscoverConfig, configDirectory: string): DiscoveryResult {
+export function discoverReleases(discover: DiscoverConfig, configDirectory: string, migrations?: MigrationFormat): DiscoveryResult {
+  const path = migrations?.folder ?? discover.file;
+  if (!path) throw new Error("discover needs file, or migrations in the config");
+  /** The schema version at a commit, and text that changes when its migrations do. */
+  const read = (repo: string, commit: string): { version?: number; text?: string } => {
+    if (migrations) {
+      const found = migrations.describe(showFolder(repo, commit, path));
+      return { version: found?.version, text: found?.fingerprint };
+    }
+    const text = showFile(repo, commit, path);
+    return { text, version: text === undefined ? undefined : schemaVersionIn(text, discover.pattern) };
+  };
   if (!discover.sources.length) throw new Error("discover.sources is empty");
   const out = resolve(configDirectory, discover.out ?? "releases.json");
   const relativeRepo = (repo: string) => relative(dirname(out), repo) || ".";
@@ -101,9 +116,8 @@ export function discoverReleases(discover: DiscoverConfig, configDirectory: stri
 
   for (const source of discover.sources) {
     const repo = resolve(configDirectory, source.repo);
-    for (const info of commitsTouching(repo, source.ref, discover.file, source.firstParent ?? discover.firstParent ?? true)) {
-      const text = showFile(repo, info.commit, discover.file);
-      const version = text === undefined ? undefined : schemaVersionIn(text, discover.pattern);
+    for (const info of commitsTouching(repo, source.ref, path, source.firstParent ?? discover.firstParent ?? true)) {
+      const { text, version } = read(repo, info.commit);
       if (version === undefined) continue;
       if (version < highest) {
         skipped.push(`${info.commit.slice(0, 12)} (${source.repo}) declares schema ${version} after ${highest} was introduced: ${info.subject}`);
@@ -124,13 +138,12 @@ export function discoverReleases(discover: DiscoverConfig, configDirectory: stri
       }
     }
     const tip = resolveCommit(repo, source.ref);
-    const tipText = showFile(repo, tip, discover.file);
-    const tipVersion = tipText === undefined ? undefined : schemaVersionIn(tipText, discover.pattern);
+    const { text: tipText, version: tipVersion } = read(repo, tip);
     if (tipVersion !== undefined) last = { repo, commit: tip, version: tipVersion, text: tipText! };
   }
   // For the newest version, the head release stands in for its last edit, unless the edit was undone since.
   if (!(last && last.version === highest && last.text === edited?.text && last.commit !== releases.at(-1)?.commit)) flushEdited();
-  if (!releases.length) throw new Error(`No schema versions found in the history of ${discover.file}`);
+  if (!releases.length) throw new Error(`No schema versions found in the history of ${path}`);
 
   // The target is what ships next: the tip of the newest history.
   if (last && last.commit !== releases.at(-1)!.commit) {
@@ -144,7 +157,7 @@ export function discoverReleases(discover: DiscoverConfig, configDirectory: stri
 
   const previous = existsSync(out) ? (JSON.parse(readFileSync(out, "utf8")) as ReleasesFile) : undefined;
   const changes = previous ? diffReleases(previous.releases, releases) : [];
-  const next: ReleasesFile = { file: discover.file, releases };
+  const next: ReleasesFile = { file: path, releases };
   writeFileSync(out, `${JSON.stringify(next, null, 2)}\n`);
   return { path: out, releases, changes, skipped };
 }
@@ -176,7 +189,7 @@ export type BuildOptions = Omit<GitSource, "repo" | "commit">;
  */
 export function gitReleases(
   file: string | URL,
-  build: BuildOptions | ((release: DiscoveredRelease) => BuildOptions & { readonly options?: unknown }),
+  build: BuildOptions | ((release: DiscoveredRelease) => BuildOptions & { readonly options?: unknown }) = {},
 ): Release[] {
   const path = file instanceof URL ? fileURLToPath(file) : file;
   if (!isAbsolute(path)) throw new Error("gitReleases needs an absolute path or a file URL (use new URL(..., import.meta.url))");

@@ -7,7 +7,10 @@ later. vanwinkle checks that their data survives: every old release upgrading
 straight to the current one, migrations interrupted partway, and older apps
 opening databases a newer version already touched.
 
-Status: early. SQLite only, apps whose database code runs on Node (`node:sqlite`).
+Status: early, SQLite only. Apps whose database code runs on Node with
+`node:sqlite` get every check. Apps in any other language, or with another
+SQLite library, run through [commands](#apps-in-any-language), which covers
+every check except `crash`.
 
 ## What it checks
 
@@ -93,6 +96,89 @@ export default defineConfig({
   deterministic: true,                  // tag generated ids, freeze the clock
 });
 ```
+
+If a release reads files while it runs, such as a migrations folder, list them
+in `assets`: they are put next to the built module, in `release.directory`.
+
+### Apps in any language
+
+`runtime.command` drives releases through commands instead of a JavaScript
+module:
+
+```ts
+export default defineConfig({
+  subject: "notes",
+  database: "notes.sqlite",
+  releases: [
+    { id: "1.0", schemaVersion: 1, directory: "./builds/1.0" },
+    { id: "1.1", schemaVersion: 2, directory: "./builds/1.1" },
+  ],
+  refusal: /newer than this build/,
+  runtime: {
+    command: {
+      open: ["./notes", "--migrate-only", "{db}"],            // open as the app does, then exit
+      seed: ["sqlite3", "{db}", ".read {config}/seed.sql"],   // runs after open, for fixtures
+      probe: ["./notes", "export", "--json", "{db}"],         // optional: prints one JSON value
+    },
+  },
+  fixtures: { dir: "./fixtures" },
+});
+```
+
+Commands start without a shell, in the release's directory. `{db}`,
+`{release}`, `{version}`, `{directory}` and `{config}` (the config file's
+directory) are filled in, and are also in the environment as `VANWINKLE_DB`
+and so on. A command can also be a function of the release that returns the list.
+
+Exit code 0 means it worked. A release refuses a database by failing with
+output that matches `refusal`; without a `refusal` pattern, by exiting with
+code 64. Anything else is a failure. Processes a command leaves behind get
+5 seconds to finish, then are stopped with a warning.
+
+Releases can come from git here too: `gitReleases(new URL("./releases.json", import.meta.url))`.
+Each is checked out into the cache without a `.git` directory, and `build`
+(such as `["npm", "ci"]`) runs there once.
+
+vanwinkle cannot stop a command at a chosen point, so the `crash` check is
+reported as not run, and asking for it with `--checks crash` is an error.
+`deterministic` and `walPending` are not available either.
+
+### Drizzle
+
+Drizzle records migrations in its own table and never sets `user_version`.
+`migrations: drizzle()` makes the schema version the number of migrations:
+
+```ts
+import { defineConfig, drizzle, gitReleases } from "vanwinkle";
+
+export default defineConfig({
+  // ...
+  migrations: drizzle({ folder: "drizzle" }),        // and { table } if you set migrationsTable
+  discover: { sources: [{ repo: ".", ref: "main" }] },
+  releases: gitReleases(new URL("./releases.json", import.meta.url), {
+    entry: "src/db.ts",
+    assets: ["drizzle"],                             // the migrator reads it at run time
+  }),
+  runtime: {
+    open: (db, path, release) => db.open(path, `${release.directory}/drizzle`),
+    close: (handle) => handle.close(),
+  },
+});
+```
+
+`releases discover` then follows the folder's history, in both the
+`meta/_journal.json` layout and the one-folder-per-migration layout of the 1.0
+betas, and notices a migration edited after it shipped. Up to 0.45, Drizzle
+silently skips a migration dated before the last one applied, which happens
+when branches merge out of order; the `upgrade` check catches it. Drizzle does
+not refuse a database from a newer release, so `retreat` fails unless the app
+checks for that itself or its releases declare `opensNewer: true`.
+
+With `better-sqlite3` or `libsql`, which vanwinkle cannot stop partway, use
+the command runtime.
+
+For other tools that keep a migrations table, write a `MigrationFormat`:
+a query for the schema version, the table's name, and how to read the folder.
 
 ### Apps killed with data in the WAL
 
@@ -206,7 +292,7 @@ Commit your fixtures: the Action checks them, it does not capture them.
 | `keep-failures` | `5` | how many failures' databases to upload; `0` for none |
 | `artifact-name` | `vanwinkle` | set it per job in a matrix |
 | `retention-days` | `7` | |
-| `cache` | `true` | cache releases built from git history |
+| `cache` | `true` | cache releases built or checked out from git history |
 
 Outputs: `passed`, `failures`, `warnings`, `report` (JSON path) and `junit`
 (XML path). It runs on Linux and macOS runners.
