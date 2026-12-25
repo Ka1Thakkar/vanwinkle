@@ -68,17 +68,29 @@ async function run(options: Parameters<typeof write>[0] = {}, checks?: Omit<Para
 }
 
 describe("the command runtime", () => {
-  it("passes a good app, and says the crash check did not run", async () => {
+  it("passes a good app, crashes included", async () => {
     const report = await run();
     assert.deepEqual(report.findings, [], show(report));
-    assert.deepEqual(report.untested.map(({ check: name, fixture }) => `${name}/${fixture}`), ["crash/schema-1", "crash/schema-2"]);
-    assert.match(formatReport(report), /not run: the command runtime cannot stop a release partway/);
-    assert.match(formatJUnit(report), /classname="vanwinkle\.crash" name="schema-1">\n\s+<skipped message="could not run: the command runtime/);
+    assert.deepEqual(report.untested, []);
+    assert.ok(report.stats.crashPoints > 0);
   });
 
-  it("refuses to pass a crash check asked for by name", async () => {
+  it("says why the crash check did not run without a C compiler, and refuses to pass it when asked for by name", async () => {
     const configPath = write();
-    await assert.rejects(check({ configPath, checks: ["crash"] }), /crash check needs the node runtime/);
+    await captureFixtures({ configPath });
+    const { CC } = process.env;
+    process.env.CC = "no-such-compiler";
+    try {
+      const report = await check({ configPath });
+      assert.deepEqual(report.findings, [], show(report));
+      assert.deepEqual(report.untested.map(({ check: name, fixture }) => `${name}/${fixture}`), ["crash/schema-1", "crash/schema-2"]);
+      assert.match(formatReport(report), /not run: recording a command's writes needs a C compiler/);
+      assert.match(formatJUnit(report), /classname="vanwinkle\.crash" name="schema-1">\n\s+<skipped message="could not run: recording a command/);
+      await assert.rejects(check({ configPath, checks: ["crash"] }), /The crash check cannot run: recording a command's writes needs a C compiler/);
+    } finally {
+      if (CC === undefined) delete process.env.CC;
+      else process.env.CC = CC;
+    }
   });
 
   it("catches lost data and an old release that opens a newer database", async () => {

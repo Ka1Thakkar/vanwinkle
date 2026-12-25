@@ -8,9 +8,8 @@ straight to the current one, migrations interrupted partway, and older apps
 opening databases a newer version already touched.
 
 Status: early, SQLite only. Apps whose database code runs on Node with
-`node:sqlite` get every check. Apps in any other language, or with another
-SQLite library, run through [commands](#apps-in-any-language), which covers
-every check except `crash`.
+`node:sqlite` run directly. Apps in any other language, or with another SQLite
+library, run through [commands](#apps-in-any-language), with the same checks.
 
 ## What it checks
 
@@ -25,13 +24,14 @@ every check except `crash`.
 | `retreat` | Does every older release refuse a newer database without touching it? |
 | `crash` | If the upgrade is killed at any point, can the target finish it, and can the old release still open the file safely? |
 
-Crash points are every SQL action outside a transaction, every write the app
+With the Node runtime, crash points are every SQL action outside a transaction, every write the app
 makes to files next to the database, every close, and a sample of points
 inside each transaction, in worker threads too. If the upgrade changes the
 database and no write was seen (another process did it, say), the check fails
 instead of passing untested. vanwinkle records one upgrade run, then reruns it
 once per point in a fresh process that kills itself (SIGKILL) at that point.
-This tests process crashes, not power loss.
+Commands are crashed [another way](#apps-in-any-language). Both test process
+crashes, not power loss.
 
 An app that migrates in autocommit mode makes every statement a crash point,
 which can mean thousands of runs. `crash: { maxPoints: 40 }` caps the points
@@ -139,9 +139,29 @@ Releases can come from git here too: `gitReleases(new URL("./releases.json", imp
 Each is checked out into the cache without a `.git` directory, and `build`
 (such as `["npm", "ci"]`) runs there once.
 
-vanwinkle cannot stop a command at a chosen point, so the `crash` check is
-reported as not run, and asking for it with `--checks crash` is an error.
-`deterministic` and `walPending` are not available either.
+For the `crash` check, vanwinkle records every change `open` makes to the
+database's directory and rebuilds the files as they were after each one. That
+is what a killed process leaves, down to half a transaction on disk. Every
+file operation, every commit and the end of each run of writes is a crash
+point; the writes in between are sampled.
+
+The recorder is a small C library that vanwinkle compiles with `cc` (or `$CC`)
+on first use and preloads into the command, on Linux and macOS. It cannot see
+into every program:
+
+- macOS keeps it out of its own programs, such as `/bin/sh`, `/usr/bin/env` and
+  `/usr/bin/python3`, and anything those start, and out of some hardened apps.
+  Name the real program in the command instead of a script.
+- On Linux it cannot see into statically linked programs, including Go
+  programs that do not use cgo.
+- Writes through a shared memory mapping are not seen (SQLite's own `-shm`
+  file does not matter).
+
+So vanwinkle checks that the recording leads to exactly the files the command
+left. If it does not, the crash check is reported as not run, with the reason,
+and asking for it with `--checks crash` fails.
+
+`deterministic` and `walPending` are not available with commands.
 
 ### Drizzle
 
@@ -174,8 +194,8 @@ when branches merge out of order; the `upgrade` check catches it. Drizzle does
 not refuse a database from a newer release, so `retreat` fails unless the app
 checks for that itself or its releases declare `opensNewer: true`.
 
-With `better-sqlite3` or `libsql`, which vanwinkle cannot stop partway, use
-the command runtime.
+With `better-sqlite3` or `libsql`, which vanwinkle cannot stop partway from
+inside, use the command runtime.
 
 For other tools that keep a migrations table, write a `MigrationFormat`:
 a query for the schema version, the table's name, and how to read the folder.
@@ -302,12 +322,12 @@ Outputs: `passed`, `failures`, `warnings`, `report` (JSON path) and `junit`
 Pillai et al., [*All File Systems Are Not Created Equal: On the Complexity of
 Crafting Crash-Consistent Applications* (OSDI 2014)](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/pillai)
 introduces ALICE, a framework for finding application crash-consistency bugs.
-Its trace-and-replay approach informs vanwinkle's planned later stages:
-syscall trace replay to construct migration crash states, followed by opt-in
-power-loss testing that explores dropped or reordered unsynced writes.
-Neither is implemented yet. Today's logical-event instrumentation reruns
-migrations with SIGKILL at selected points; it tests process crashes, not
-power loss or filesystem persistence guarantees.
+vanwinkle tests commands in that way: it records an upgrade's file operations
+and replays prefixes of them to construct crash states. Node releases are
+instead rerun with SIGKILL at selected points. Both test process crashes, not
+power loss or filesystem persistence guarantees. Opt-in power-loss testing,
+which would explore dropped or reordered unsynced writes, is planned and not
+implemented.
 
 ## Development
 

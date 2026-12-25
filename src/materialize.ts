@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { build, version as esbuildVersion } from "esbuild";
 import { releasePath, trackPath } from "./cleanup.ts";
@@ -38,11 +37,6 @@ export interface GitSource {
 
 /** Bump when the output of a build changes for the same inputs. */
 const BUILD_FORMAT = 1;
-
-export function defaultCacheDirectory(): string {
-  if (process.env.VANWINKLE_CACHE_DIR) return process.env.VANWINKLE_CACHE_DIR;
-  return join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "vanwinkle");
-}
 
 /**
  * Bundles a release's entry module from a commit into one ES module, cached by

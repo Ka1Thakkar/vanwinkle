@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { trackRunning } from "../cleanup.ts";
 import type { Command, CommandRuntime, LoadedConfig, Release } from "../config.ts";
 import { Scratch } from "../files.ts";
+import { recordingEnvironment, type Recording } from "../crash/writes.ts";
 import { plainValue } from "../plain.ts";
 import type { ChildOutcome } from "./node.ts";
 
@@ -51,21 +52,24 @@ export interface CommandRun {
   readonly op: "open" | "seed";
   readonly probe?: boolean;
   readonly timeoutMs: number;
+  /** Records what `open` writes to the work directory. */
+  readonly record?: Recording;
 }
 
 /** Runs one release against one database with the config's commands. */
 export async function runCommands(run: CommandRun): Promise<ChildOutcome> {
   const { loaded, runtime, release, workDir } = run;
   const { open, seed, probe } = runtime.command;
-  const step = (command: Command, directory: string) => {
+  const step = (command: Command, directory: string, record?: Recording) => {
     const values: CommandValues = {
       config: loaded.directory, directory: run.directory, release: release.id,
       version: String(release.schemaVersion), db: join(directory, loaded.database),
     };
-    return execute(resolveCommand(command, release, values), run.directory, commandEnvironment(runtime, values), run.timeoutMs);
+    const env = commandEnvironment(runtime, values);
+    return execute(resolveCommand(command, release, values), run.directory, record ? recordingEnvironment(record, directory, env) : env, run.timeoutMs);
   };
 
-  const opened = await step(open, workDir);
+  const opened = await step(open, workDir, run.record);
   let lingering = opened.lingering;
   const outcome = (result: ChildOutcome["result"], from: Execution): ChildOutcome => ({ result, signal: from.signal, stderr: from.stderr });
   if (opened.timedOut || opened.signal || opened.code !== 0) {

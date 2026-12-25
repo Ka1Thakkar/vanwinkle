@@ -1,0 +1,330 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync, closeSync, existsSync, fstatSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  readFileSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, writeSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import { firstDifferentFile, type Scratch } from "../files.ts";
+import { stableLabel, type CrashEvent } from "./instrument.ts";
+
+/**
+ * Stage B: crash states of a program in any language. `native/recorder.c`,
+ * preloaded into the program, writes down each change it makes to the work
+ * directory. A killed process loses nothing it already handed to the kernel,
+ * so replaying the first N changes gives what a crash after change N leaves.
+ */
+
+export interface Recording {
+  readonly library: string;
+  readonly trace: string;
+}
+
+const SOURCE = join(import.meta.dirname, "../../native/recorder.c");
+const FLAGS: Partial<Record<NodeJS.Platform, readonly string[]>> = {
+  // Both architectures, so that programs running under Rosetta are recorded too.
+  darwin: ["-dynamiclib", "-arch", "arm64", "-arch", "x86_64"],
+  linux: ["-shared", "-fPIC", "-U_FORTIFY_SOURCE"],
+};
+
+/** Compiles the recorder once per cache directory. Throws with the reason when it cannot. */
+export async function recorderLibrary(cacheDirectory: string): Promise<string> {
+  const flags = FLAGS[process.platform];
+  if (!flags) throw new Error(`recording a command's writes works on Linux and macOS, not on ${process.platform}`);
+  const compiler = (process.env.CC || "cc").trim().split(/\s+/);
+  const key = createHash("sha256")
+    .update(JSON.stringify([readFileSync(SOURCE, "utf8"), flags, compiler, process.platform, process.arch]))
+    .digest("hex").slice(0, 24);
+  const directory = join(cacheDirectory, "recorder");
+  const library = join(directory, `${key}.${process.platform === "darwin" ? "dylib" : "so"}`);
+  if (existsSync(library)) return library;
+  mkdirSync(directory, { recursive: true });
+  const staging = mkdtempSync(join(directory, ".build-"));
+  try {
+    const output = join(staging, "recorder");
+    await promisify(execFile)(compiler[0]!, [...compiler.slice(1), "-O2", ...flags, "-o", output, SOURCE, ...(process.platform === "linux" ? ["-ldl"] : [])]);
+    renameSync(output, library);
+  } catch (error) {
+    const { code, stderr, message } = error as NodeJS.ErrnoException & { stderr?: string };
+    throw new Error(code === "ENOENT"
+      ? `recording a command's writes needs a C compiler, and there is no ${compiler[0]} (CC names another)`
+      : `compiling the write recorder failed: ${(stderr?.trim() || message).split("\n").slice(0, 5).join(" | ")}`);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+  return library;
+}
+
+export function recordingEnvironment(recording: Recording, workDir: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const preload = process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
+  closeSync(openSync(recording.trace, "a"));
+  return {
+    ...env,
+    [preload]: [recording.library, ...(env[preload] ? [env[preload]] : [])].join(":"),
+    VANWINKLE_RECORD_ROOT: realpathSync(workDir),
+    VANWINKLE_RECORD_TRACE: realpathSync(recording.trace),
+  };
+}
+
+/** One recorded change. Paths start with a slash, below the work directory. */
+interface Change {
+  /**
+   * C created, T size set, W data written, P whole file replaced, M mode,
+   * R renamed, E two names exchanged, L hard link, S symbolic link,
+   * U removed, D directory made.
+   */
+  readonly op: string;
+  readonly mode: number;
+  readonly path: string;
+  /** Where to, for R, E and L; what a symbolic link says. */
+  readonly second: string;
+  readonly offset: number;
+  /** Where the data is in the trace file. */
+  readonly at: number;
+  readonly length: number;
+}
+
+const HEADER = 40;
+const MAGIC = 0x564e574b;
+
+function readFully(fd: number, buffer: Buffer, position: number): boolean {
+  for (let done = 0; done < buffer.length;) {
+    const count = readSync(fd, buffer, done, buffer.length - done, position + done);
+    if (count === 0) return false;
+    done += count;
+  }
+  return true;
+}
+
+function readTrace(fd: number): Change[] {
+  const { size } = fstatSync(fd);
+  const changes: Change[] = [];
+  const header = Buffer.alloc(HEADER);
+  for (let at = 0; at < size;) {
+    if (!readFully(fd, header, at) || header.readUInt32LE(0) !== MAGIC) throw new Unrecorded("the recording is damaged (is the disk full?)");
+    const names = Buffer.alloc(header.readUInt32LE(12) + header.readUInt32LE(16));
+    const length = Number(header.readBigUInt64LE(32));
+    const data = at + HEADER + names.length;
+    if (data + length > size || !readFully(fd, names, at + HEADER)) throw new Unrecorded("the recording is damaged (is the disk full?)");
+    const split = header.readUInt32LE(12);
+    changes.push({
+      op: String.fromCharCode(header.readUInt32LE(4)), mode: header.readUInt32LE(8),
+      path: names.toString("utf8", 0, split), second: names.toString("utf8", split),
+      offset: Number(header.readBigInt64LE(24)), at: data, length,
+    });
+    at = data + length;
+  }
+  return changes;
+}
+
+/** The recording does not account for everything the run did, so nothing can be said about its crash states. */
+export class Unrecorded extends Error {
+  /** The first file that differs, for hiding its name in private subjects. */
+  readonly file?: string;
+
+  constructor(message: string, file?: string) {
+    super(message);
+    this.file = file;
+  }
+}
+
+/** Rebuilds the states of a recorded run, in order. */
+export class Replay {
+  readonly events: readonly CrashEvent[];
+  readonly #changes: readonly Change[];
+  /** For each event, how many changes come before the crash. */
+  readonly #ends: readonly number[] = [];
+  readonly #fd: number;
+  readonly #root: string = "";
+  readonly #recorded: string;
+  readonly #scratch: Scratch;
+  #done = 0;
+
+  /**
+   * `start` is the directory as it was before the run and `finish` as the run
+   * left it, at the path it ran in. Throws `Unrecorded` when the recording
+   * does not lead from one to the other.
+   */
+  constructor(scratch: Scratch, database: string, trace: string, start: string, finish: string) {
+    this.#scratch = scratch;
+    this.#recorded = realpathSync(finish);
+    this.#fd = openSync(trace, "r");
+    try {
+      const begin = () => {
+        const directory = scratch.copy(start, "replay");
+        rmSync(join(directory, `${database}-shm`), { force: true });
+        return directory;
+      };
+      this.#changes = readTrace(this.#fd).filter((change) => !change.path.endsWith("-shm"));
+      const whole = begin();
+      const ends: number[] = [];
+      for (const [index, change] of this.#changes.entries()) {
+        if (this.#apply(change, whole)) ends.push(index + 1);
+      }
+      const file = firstDifferentFile(finish, whole);
+      if (file) throw new Unrecorded("vanwinkle did not see everything it wrote", file);
+      scratch.remove(whole);
+      this.#ends = ends;
+      this.events = this.#describe();
+      this.#root = begin();
+    } catch (error) {
+      this.close();
+      throw error;
+    }
+  }
+
+  close(): void {
+    closeSync(this.#fd);
+    if (this.#root) this.#scratch.remove(this.#root);
+  }
+
+  /** A new directory as a crash at this event leaves it. Events must be asked for in order. */
+  stateAt(event: CrashEvent, label: string): string {
+    const end = this.#ends[event.index]!;
+    if (end < this.#done) throw new Error("Crash states must be rebuilt in order");
+    while (this.#done < end) this.#apply(this.#changes[this.#done++]!, this.#root);
+    return this.#scratch.copy(this.#root, label);
+  }
+
+  /**
+   * Consecutive writes to one file form a run. The last one is always a crash
+   * point and the others are sampled, like statements in a transaction. A
+   * commit in the WAL ends a run too, since nothing else marks it.
+   */
+  #describe(): CrashEvent[] {
+    const commits = this.#walCommits();
+    return this.#ends.map((end, index) => {
+      const change = this.#changes[end - 1]!;
+      const next = this.#ends[index + 1] === undefined ? undefined : this.#changes[this.#ends[index + 1]! - 1]!;
+      const last = commits.has(end - 1) || next?.op !== "W" || next.path !== change.path;
+      const two = change.op === "R" || change.op === "E" || change.op === "L";
+      return {
+        index,
+        kind: change.op === "W" ? "write" : "fs",
+        label: stableLabel(describeChange(change)),
+        inTransaction: change.op === "W" && !last,
+        files: [change.path, ...(two ? [change.second] : [])].map(stableLabel),
+      };
+    });
+  }
+
+  /** Changes that complete a transaction in a WAL: the page after a frame header that says how large the database is after commit. */
+  #walCommits(): Set<number> {
+    const commits = new Set<number>();
+    const header = Buffer.alloc(24);
+    for (const [index, change] of this.#changes.entries()) {
+      if (change.op !== "W" || !change.path.endsWith("-wal") || change.length !== 24 || change.offset < 32) continue;
+      if (!readFully(this.#fd, header, change.at) || header.readUInt32BE(4) === 0) continue;
+      const page = this.#changes[index + 1];
+      commits.add(page?.op === "W" && page.path === change.path && page.offset === change.offset + 24 ? index + 1 : index);
+    }
+    return commits;
+  }
+
+  /** Makes one change below `root`. False when it changes nothing. */
+  #apply(change: Change, root: string): boolean {
+    const path = join(root, change.path);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    try {
+      switch (change.op) {
+        case "C":
+          if (stat) return false;
+          closeSync(openSync(path, "wx"));
+          chmodSync(path, change.mode);
+          return true;
+        case "T":
+          if (stat?.size === change.offset) return false;
+          this.#edit(path, change, (fd) => ftruncateSync(fd, change.offset));
+          return true;
+        case "W":
+          this.#edit(path, change, (fd) => this.#copyData(change, fd));
+          return true;
+        case "P":
+          if (stat && this.#holds(path, change)) return false;
+          this.#edit(path, change, (fd) => { ftruncateSync(fd, 0); this.#copyData(change, fd); });
+          return true;
+        case "M":
+          if (stat && (stat.mode & 0o7777) === change.mode) return false;
+          chmodSync(path, change.mode);
+          return true;
+        case "R":
+          renameSync(path, join(root, change.second));
+          return true;
+        case "E": {
+          const aside = join(root, `.vanwinkle-exchange-${process.pid}`);
+          renameSync(path, aside);
+          renameSync(join(root, change.second), path);
+          renameSync(aside, join(root, change.second));
+          return true;
+        }
+        case "L":
+          linkSync(path, join(root, change.second));
+          return true;
+        case "S":
+          // A link into the work directory has to lead into the copy.
+          symlinkSync(change.second.startsWith(`${this.#recorded}/`) ? root + change.second.slice(this.#recorded.length) : change.second, path);
+          return true;
+        case "U":
+          if (!stat) return false;
+          rmSync(path, { recursive: true });
+          return true;
+        case "D":
+          if (stat) return false;
+          mkdirSync(path);
+          chmodSync(path, change.mode);
+          return true;
+        default:
+          throw new Unrecorded("the recording is damaged");
+      }
+    } catch (error) {
+      if (error instanceof Unrecorded) throw error;
+      throw new Unrecorded(`vanwinkle did not see everything it wrote (${(error as NodeJS.ErrnoException).code ?? (error as Error).message} when replaying)`, change.path.slice(1));
+    }
+  }
+
+  /** Opens a file for changing, even one whose mode no longer allows it, or that appeared without a recorded creation. */
+  #edit(path: string, change: Change, edit: (fd: number) => void): void {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    const locked = stat && (stat.mode & 0o600) !== 0o600;
+    if (locked) chmodSync(path, stat.mode | 0o600);
+    if (!stat && !existsSync(dirname(path))) throw Object.assign(new Error("no directory"), { code: "ENOENT" });
+    const fd = openSync(path, stat ? "r+" : "wx+");
+    try { edit(fd); } finally { closeSync(fd); }
+    if (locked) chmodSync(path, stat.mode);
+    else if (!stat && change.mode) chmodSync(path, change.mode);
+  }
+
+  #copyData(change: Change, fd: number): void {
+    const buffer = Buffer.alloc(Math.min(change.length, 1 << 20));
+    for (let done = 0; done < change.length;) {
+      const part = buffer.subarray(0, Math.min(buffer.length, change.length - done));
+      if (!readFully(this.#fd, part, change.at + done)) throw new Unrecorded("the recording is damaged");
+      for (let written = 0; written < part.length;) written += writeSync(fd, part, written, part.length - written, change.offset + done + written);
+      done += part.length;
+    }
+  }
+
+  #holds(path: string, change: Change): boolean {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.size !== change.length || (stat.mode & 0o400) === 0) return false;
+    const data = Buffer.alloc(change.length);
+    return readFully(this.#fd, data, change.at) && data.equals(readFileSync(path));
+  }
+}
+
+function describeChange({ op, path, second, offset, length, mode }: Change): string {
+  switch (op) {
+    case "C": return `after creating ${path}`;
+    case "T": return `after setting the size of ${path} to ${offset}`;
+    case "W": return `after writing ${length} bytes at ${offset} to ${path}`;
+    case "P": return `after writing ${path}`;
+    case "M": return `after changing the mode of ${path} to ${mode.toString(8)}`;
+    case "R": return `after renaming ${path} → ${second}`;
+    case "E": return `after exchanging ${path} → ${second}`;
+    case "L": return `after linking ${path} → ${second}`;
+    case "S": return `after making the link ${path}`;
+    case "U": return `after deleting ${path}`;
+    default: return `after making the directory ${path}`;
+  }
+}

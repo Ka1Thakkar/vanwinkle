@@ -117,6 +117,24 @@ export function hashDirectory(directory: string): string {
   return hash.digest("hex");
 }
 
+/**
+ * The first name whose kind or content differs between two directories.
+ * `-shm` files are left out: SQLite writes them through shared memory, and
+ * the first connection after a crash rebuilds them.
+ */
+export function firstDifferentFile(expected: string, actual: string): string | undefined {
+  const list = (directory: string) => new Map(entries(directory).filter((entry) => !entry.name.endsWith("-shm")).map((entry) => [entry.name, entry]));
+  const was = list(expected);
+  const now = list(actual);
+  for (const name of [...new Set([...was.keys(), ...now.keys()])].sort()) {
+    const a = was.get(name);
+    const b = now.get(name);
+    if (!a || !b || a.kind !== b.kind) return name;
+    if (a.kind === "file" && readable(a.path, a.mode, () => sha256File(a.path)) !== readable(b.path, b.mode, () => sha256File(b.path))) return name;
+  }
+  return undefined;
+}
+
 const JOURNALS = /-(wal|shm|journal)$/;
 
 /** Files (and empty directories) an app left next to its database at any depth, ignoring SQLite's own journal files. */
