@@ -30,9 +30,10 @@ import { pragmaWrite, splitStatements, statementLabel } from "../sqlite/sql.ts";
 
 export interface CrashEvent {
   readonly index: number;
-  readonly kind: "sql" | "run" | "fs" | "close";
+  /** `write` is a write the recorder saw (see `writes.ts`); the others come from the instrumented Node process. */
+  readonly kind: "sql" | "run" | "fs" | "close" | "write";
   readonly label: string;
-  /** True when an explicit transaction was open, so a crash here should roll back. */
+  /** True when an explicit transaction was open, so a crash here should roll back. For `write`: more writes to the same file follow. */
   readonly inTransaction: boolean;
   /** File names in the label, so they can be hidden for private subjects. */
   readonly files?: readonly string[];

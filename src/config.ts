@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { MigrationFormat } from "./migrations.ts";
 import type { GitSource } from "./materialize.ts";
@@ -180,7 +181,11 @@ export interface Config {
   /** How long one release process may run, in milliseconds, before it counts as hung. Default 60 000. */
   readonly timeoutMs?: number;
   readonly crash?: {
-    /** In-transaction crash points sampled per transaction (they should all roll back). Default 3. */
+    /**
+     * In-transaction crash points sampled per transaction (they should all
+     * roll back). Default 3. With commands: writes sampled per run of writes
+     * to one file, besides the last one, which is always a crash point.
+     */
     readonly sampleInTransaction?: number;
     /**
      * At most this many crash points per fixture. Off by default. When a
@@ -271,6 +276,11 @@ export async function importConfig(absolute: string): Promise<Config> {
   return config;
 }
 
+export function cacheDirectory({ config, directory }: LoadedConfig): string {
+  if (config.cacheDir) return resolve(directory, config.cacheDir);
+  return process.env.VANWINKLE_CACHE_DIR || join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "vanwinkle");
+}
+
 export interface PreparedRelease {
   /** The module with its database code; undefined with the command runtime. */
   readonly module?: string;
@@ -293,7 +303,7 @@ export function prepareRelease(loaded: LoadedConfig, release: Release): Promise<
 }
 
 async function prepare(loaded: LoadedConfig, release: Release): Promise<PreparedRelease> {
-  const { runtime, cacheDir } = loaded.config;
+  const { runtime } = loaded.config;
   if (release.module) {
     const module = resolve(loaded.directory, release.module);
     return { module, directory: dirname(module) };
@@ -304,10 +314,10 @@ async function prepare(loaded: LoadedConfig, release: Release): Promise<Prepared
     return { directory };
   }
   // Imported lazily: release processes load this file too and never build.
-  const { checkOut, defaultCacheDirectory, materialize } = await import("./materialize.ts");
-  const cacheDirectory = cacheDir ? resolve(loaded.directory, cacheDir) : defaultCacheDirectory();
-  if (isCommandRuntime(runtime)) return { directory: await checkOut(loaded.directory, release, runtime, cacheDirectory) };
-  const module = await materialize(release.source, loaded.directory, cacheDirectory);
+  const { checkOut, materialize } = await import("./materialize.ts");
+  const cache = cacheDirectory(loaded);
+  if (isCommandRuntime(runtime)) return { directory: await checkOut(loaded.directory, release, runtime, cache) };
+  const module = await materialize(release.source, loaded.directory, cache);
   return { module, directory: dirname(module) };
 }
 

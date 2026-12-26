@@ -4,11 +4,12 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
-import { isCommandRuntime, loadConfig, type LoadedConfig, type Release } from "./config.ts";
+import { cacheDirectory, isCommandRuntime, loadConfig, type LoadedConfig, type Release } from "./config.ts";
 import type { CrashEvent } from "./crash/instrument.ts";
 import { stableLabel } from "./crash/instrument.ts";
 import { appFiles, compareSidecars, extraFiles, hashDirectory, Scratch, sha256File, stateOf, UnreadableDatabase, type SidecarOptions } from "./files.ts";
 import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures } from "./fixtures.ts";
+import { recorderLibrary, recorderRejected, Replay, Unrecorded } from "./crash/writes.ts";
 import { capturedSubject, fixtureSubject, type UpgradeSubject } from "./subjects.ts";
 import { plainValue } from "./plain.ts";
 import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
@@ -82,8 +83,10 @@ export interface Untested {
   readonly reason: string;
 }
 
+const UNSEEN = process.platform === "darwin"
+  ? "macOS keeps the recorder out of its own programs (/bin/sh, /usr/bin/env, /usr/bin/python3) and anything they start, and out of hardened apps"
+  : "the recorder cannot see into statically linked programs, or writes through a memory mapping";
 const NO_DATABASE = "no upgraded database to test";
-const NO_CRASH = "the command runtime cannot stop a release partway";
 
 export interface CheckOptions {
   readonly configPath: string;
@@ -108,6 +111,10 @@ interface Context {
   /** Files that belong to the database, by name. */
   readonly sidecars: readonly string[];
   readonly untested: Untested[];
+  /** Records what commands write, for the crash check; undefined with the node runtime. */
+  readonly recorder?: string;
+  /** The crash check was asked for by name, so not being able to run it is a failure. */
+  readonly crashNamed: boolean;
   readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number };
 }
 
@@ -116,14 +123,27 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   if (options.jobs !== undefined && (!Number.isInteger(options.jobs) || options.jobs < 1)) throw new Error(`jobs must be a whole number above 0, got ${options.jobs}`);
   const loaded = await loadConfig(options.configPath);
   const commands = isCommandRuntime(loaded.config.runtime);
-  // Left out quietly when every check runs, but asking for it by name must not pass.
-  if (commands && (options.only?.check === "crash" || options.checks?.includes("crash"))) throw new Error(`The crash check needs the node runtime: ${NO_CRASH}`);
   const directory = fixturesDirectory(loaded, options.fixturesDir);
+  const enabled = new Set(options.only ? [options.only.check] : options.checks ?? CHECKS);
+  const crashNamed = options.only?.check === "crash" || (options.checks?.includes("crash") ?? false);
+  let recorder: string | undefined;
+  let noRecorder: string | undefined;
+  if (commands && enabled.has("crash")) {
+    try {
+      recorder = await recorderLibrary(cacheDirectory(loaded));
+    } catch (error) {
+      noRecorder = (error as Error).message;
+      // Left out with a reason when every check runs, but asking for it by name must not pass.
+      if (crashNamed) throw new Error(`The crash check cannot run: ${noRecorder}`);
+    }
+  }
   const context: Context = {
     loaded,
     scratch: new Scratch(),
     findings: [],
-    enabled: new Set(options.only ? [options.only.check] : options.checks ?? CHECKS),
+    enabled,
+    recorder,
+    crashNamed,
     jobs: options.jobs ?? Math.max(2, availableParallelism() - 1),
     only: options.only,
     sidecars: [...new Set([...(loaded.config.sidecars ?? []), ...(loaded.config.captured ?? []).flatMap((entry) => Object.keys(entry.sidecars ?? {}))])],
@@ -160,7 +180,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
       if (golden) upgraded.push({ fixture, golden });
       for (const check of PER_FIXTURE) {
         if (check === "upgrade" || !context.enabled.has(check)) continue;
-        const reason = commands && check === "crash" ? NO_CRASH : golden ? undefined : NO_DATABASE;
+        const reason = check === "crash" && noRecorder ? noRecorder : golden ? undefined : NO_DATABASE;
         if (reason) context.untested.push({ check, fixture: fixture.id, reason });
       }
     }
@@ -400,7 +420,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
     }
   }
 
-  if (enabled.has("crash") && !isCommandRuntime(loaded.config.runtime)) await checkCrashes(context, fixture, fixtureRelease, atBase, atGolden);
+  if (enabled.has("crash") && (context.recorder || !isCommandRuntime(loaded.config.runtime))) await checkCrashes(context, fixture, fixtureRelease, atBase, atGolden);
   return golden;
 }
 
@@ -552,7 +572,7 @@ async function checkRetreat(context: Context, golden: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Crash: Stage A logical crash points.
+// Crash: Stage A stops a Node release at logical crash points, Stage B replays what a command wrote.
 
 /** Out-of-transaction events and fs/close events always; a sample of in-transaction ones. */
 export function selectCrashPoints(events: readonly CrashEvent[], sample: number): CrashEvent[] {
@@ -589,6 +609,55 @@ export function limitCrashPoints(points: readonly CrashEvent[], max: number): Cr
   return kept.sort((a, b) => a.index - b.index);
 }
 
+interface RecordedUpgrade {
+  readonly events: readonly CrashEvent[];
+  /**
+   * A directory as a crash at this point leaves it, or why there is none.
+   * Must be called in the order of the points. `event` is where a stopped
+   * process really stopped.
+   */
+  crash(point: CrashEvent, label: string): Promise<{ readonly directory: string; readonly event?: CrashEvent } | { readonly missed: ChildOutcome }>;
+  close(): void;
+}
+
+/** Upgrades a copy of `start` once, noting every point where it can be crashed. Throws `Unrecorded` when a command's writes were not all seen. */
+async function recordUpgrade(context: Context, start: string, label: string): Promise<RecordedUpgrade | { readonly failed: ChildOutcome }> {
+  const { loaded, recorder } = context;
+  const { target } = loaded;
+  const directory = context.scratch.copy(start, label);
+  if (recorder) {
+    const traces = new Scratch(); // never kept, and in the system's temporary directory
+    try {
+      const record = { library: recorder, trace: join(traces.directory("trace"), "trace") };
+      const outcome = await open(context, target, directory, { record });
+      if (outcome.result.status !== "ok") {
+        if (recorderRejected(record, outcome.stderr)) throw new Unrecorded("a program it runs cannot load the recorder");
+        return { failed: outcome };
+      }
+      const replay = new Replay(context.scratch, loaded.database, record.trace, start, directory);
+      return {
+        events: replay.events,
+        crash: async (point, name) => ({ directory: replay.stateAt(point, name) }),
+        close: () => replay.close(),
+      };
+    } finally {
+      traces.dispose(); // the replay keeps the file open
+    }
+  }
+  const outcome = await open(context, target, directory, { crash: { mode: "record" } });
+  if (outcome.result.status !== "ok" || !outcome.result.events) return { failed: outcome };
+  return {
+    events: outcome.result.events,
+    crash: async (point, name) => {
+      const crashed = context.scratch.copy(start, name);
+      const killed = await open(context, target, crashed, { crash: { mode: "kill", at: point.index } });
+      if (killed.result.status !== "killed" || killed.signal !== "SIGKILL") return { missed: killed };
+      return { directory: crashed, event: killed.result.event };
+    },
+    close: () => {},
+  };
+}
+
 async function checkCrashes(
   context: Context,
   fixture: UpgradeSubject,
@@ -605,15 +674,24 @@ async function checkCrashes(
   };
   const why = (outcome: ChildOutcome) => describe(outcome, fixture.private);
 
-  const recorded = context.scratch.copy(base, "record");
-  const record = await open(context, target, recorded, { crash: { mode: "record" } });
-  if (record.result.status !== "ok" || !record.result.events) return add("fail", `recording the upgrade failed: ${why(record)}`);
+  let record: Awaited<ReturnType<typeof recordUpgrade>>;
+  try {
+    record = await recordUpgrade(context, base, "record");
+  } catch (error) {
+    if (!(error instanceof Unrecorded)) throw error;
+    const reason = `${error.message}${error.file === undefined ? "" : `, starting with ${fileNames(context, [error.file], fixture.private)}`}; ${UNSEEN}`;
+    if (context.crashNamed) add("fail", `the crash check could not run: ${reason}`);
+    else context.untested.push({ check: "crash", fixture: fixture.id, reason });
+    return;
+  }
+  if ("failed" in record) return add("fail", `recording the upgrade failed: ${why(record.failed)}`);
+  const { events, crash } = record;
   // A safety net: an upgrade that changes the database without one recorded write was not seen at all.
-  const writes = record.result.events.some((event) => event.kind === "sql" || event.kind === "run" || event.files?.includes(`/${loaded.database}`));
+  const writes = events.some((event) => event.kind === "write" || event.kind === "sql" || event.kind === "run" || event.files?.includes(`/${loaded.database}`));
   if (!writes && compareStates(original.state, golden.state).length) {
     add("fail", "the upgrade changed the database, but vanwinkle saw no write, so it cannot crash it there (does another process or another SQLite library do the writing?)");
   }
-  const selected = selectCrashPoints(record.result.events, loaded.config.crash?.sampleInTransaction ?? 3);
+  const selected = selectCrashPoints(events, loaded.config.crash?.sampleInTransaction ?? 3);
   const max = loaded.config.crash?.maxPoints;
   // explain names its point, so the limit never hides it.
   const points = context.only?.point !== undefined
@@ -630,15 +708,15 @@ async function checkCrashes(
   let reached = 0;
 
   await mapLimit(points, context.jobs, async (point) => {
-    const crashed = context.scratch.copy(base, `crash-${point.index}`);
-    const killed = await open(context, target, crashed, { crash: { mode: "kill", at: point.index } });
-    if (killed.result.status !== "killed" || killed.signal !== "SIGKILL") {
-      return add("warn", `crash point was not reached, so it was not tested; the upgrade may not be deterministic (${why(killed)})`, point);
+    const stopped = await crash(point, `crash-${point.index}`);
+    if ("missed" in stopped) {
+      return add("warn", `crash point was not reached, so it was not tested; the upgrade may not be deterministic (${why(stopped.missed)})`, point);
     }
+    const crashed = stopped.directory;
     reached++;
     context.stats.crashPoints++;
-    if (killed.result.event.label !== point.label) {
-      add("warn", `crash point drifted: recorded "${shownLabel(point)}", killed at "${shownLabel(killed.result.event)}"`, point);
+    if (stopped.event && stopped.event.label !== point.label) {
+      add("warn", `crash point drifted: recorded "${shownLabel(point)}", killed at "${shownLabel(stopped.event)}"`, point);
     }
     const key = hashDirectory(crashed);
     if (seen.has(key)) return;
@@ -696,7 +774,7 @@ async function checkCrashes(
     } else {
       add("fail", `${fixtureRelease.id} cannot open the crashed database: ${why(retreat)}`, point);
     }
-  });
+  }).finally(record.close);
   if (points.length && !reached) add("fail", "no crash point was reached, so no crash was tested");
 }
 
@@ -707,13 +785,19 @@ async function checkCrashes(
  */
 async function litterAfterSecondCrash(context: Context, crashed: string, point: CrashEvent, golden: string): Promise<string[] | undefined> {
   const { loaded } = context;
-  const record = await open(context, loaded.target, context.scratch.copy(crashed, "record-again"), { crash: { mode: "record" } });
-  if (record.result.status !== "ok" || !record.result.events) return undefined;
-  const again = record.result.events.find((event) => event.label === point.label);
-  if (!again) return undefined;
-  const directory = context.scratch.copy(crashed, "crash-again");
-  const killed = await open(context, loaded.target, directory, { crash: { mode: "kill", at: again.index } });
-  if (killed.result.status !== "killed") return undefined;
+  let record: Awaited<ReturnType<typeof recordUpgrade>>;
+  try {
+    record = await recordUpgrade(context, crashed, "record-again");
+  } catch (error) {
+    if (error instanceof Unrecorded) return undefined;
+    throw error;
+  }
+  if ("failed" in record) return undefined;
+  const again = record.events.find((event) => event.label === point.label);
+  const stopped = again && await record.crash(again, "crash-again");
+  record.close();
+  if (!stopped || "missed" in stopped) return undefined;
+  const { directory } = stopped;
   if ((await open(context, loaded.target, directory)).result.status !== "ok") return undefined;
   return fileChanges(context, golden, directory).added;
 }
