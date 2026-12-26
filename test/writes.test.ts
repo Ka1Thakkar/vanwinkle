@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { recorderLibrary, recordingEnvironment, Replay, Unrecorded } from "../src/crash/writes.ts";
+import { recorderLibrary, recorderRejected, recordingEnvironment, Replay, Unrecorded } from "../src/crash/writes.ts";
 import { Scratch } from "../src/files.ts";
 import { execute } from "../src/runtime/command.ts";
 import { captureFixtures, check, formatReport } from "../src/index.ts";
@@ -94,10 +94,27 @@ os._exit(0)`));
   });
 
   it("notices writes it could not see", async () => {
-    await assert.rejects(record(["env", "-u", "LD_PRELOAD", "-u", "DYLD_INSERT_LIBRARIES", ...python("open('n','w').write('x')")]),
+    await assert.rejects(record(python("subprocess.run([sys.executable, '-c', 'open(\"n\",\"w\").write(\"x\")'], env={}, check=True)")),
       (error: Unrecorded) => error instanceof Unrecorded && error.file === "n");
     await assert.rejects(record(python("import mmap\nf = open('a','r+b'); m = mmap.mmap(f.fileno(), 0); m[0:1] = b'X'; m.flush()")),
       (error: Unrecorded) => error instanceof Unrecorded && error.file === "a");
+  });
+
+  it("works from a cache whose path has a space and a colon, which preloading cannot name", async () => {
+    const copy = join(root, "a cache: here");
+    const usual = library;
+    library = await recorderLibrary(copy);
+    try {
+      assert.deepEqual((await record(python("os.unlink('a')"))).labels, ["after deleting /a"]);
+    } finally {
+      library = usual;
+    }
+  });
+
+  it("does not blame the app when a program cannot load the recorder", { skip: process.platform !== "darwin" }, () => {
+    const recording = { library: "/cache/recorder/abc.dylib", trace: "" };
+    assert.ok(recorderRejected(recording, "dyld[1]: terminating because inserted dylib '/cache/recorder/abc.dylib' could not be loaded: tried: ..."));
+    assert.ok(!recorderRejected(recording, "Error: plugin.so could not be loaded"));
   });
 
   it("says why it cannot be compiled", async () => {
@@ -173,7 +190,7 @@ describe("crashing commands", () => {
   });
 
   it("does not pass what it could not record", async () => {
-    const open = `["env", "-u", "LD_PRELOAD", "-u", "DYLD_INSERT_LIBRARIES", "python3", "{config}/app.py", "{db}", "{version}"]`;
+    const open = `["python3", "-c", "import subprocess, sys; sys.exit(subprocess.run([sys.executable] + sys.argv[1:], env={}).returncode)", "{config}/app.py", "{db}", "{version}"]`;
     const all = await run({}, { open });
     assert.deepEqual(all.findings, [], show(all));
     assert.deepEqual(all.untested.map((entry) => `${entry.check}/${entry.fixture}`), ["crash/schema-1"], show(all));

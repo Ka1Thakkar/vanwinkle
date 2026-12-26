@@ -9,7 +9,7 @@ import type { CrashEvent } from "./crash/instrument.ts";
 import { stableLabel } from "./crash/instrument.ts";
 import { appFiles, compareSidecars, extraFiles, hashDirectory, Scratch, sha256File, stateOf, UnreadableDatabase, type SidecarOptions } from "./files.ts";
 import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures } from "./fixtures.ts";
-import { recorderLibrary, Replay, Unrecorded } from "./crash/writes.ts";
+import { recorderLibrary, recorderRejected, Replay, Unrecorded } from "./crash/writes.ts";
 import { capturedSubject, fixtureSubject, type UpgradeSubject } from "./subjects.ts";
 import { plainValue } from "./plain.ts";
 import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
@@ -626,19 +626,22 @@ async function recordUpgrade(context: Context, start: string, label: string): Pr
   const { target } = loaded;
   const directory = context.scratch.copy(start, label);
   if (recorder) {
-    const traces = context.scratch.directory("trace");
+    const traces = new Scratch(); // never kept, and in the system's temporary directory
     try {
-      const trace = join(traces, "trace");
-      const outcome = await open(context, target, directory, { record: { library: recorder, trace } });
-      if (outcome.result.status !== "ok") return { failed: outcome };
-      const replay = new Replay(context.scratch, loaded.database, trace, start, directory);
+      const record = { library: recorder, trace: join(traces.directory("trace"), "trace") };
+      const outcome = await open(context, target, directory, { record });
+      if (outcome.result.status !== "ok") {
+        if (recorderRejected(record, outcome.stderr)) throw new Unrecorded("a program it runs cannot load the recorder");
+        return { failed: outcome };
+      }
+      const replay = new Replay(context.scratch, loaded.database, record.trace, start, directory);
       return {
         events: replay.events,
         crash: async (point, name) => ({ directory: replay.stateAt(point, name) }),
         close: () => replay.close(),
       };
     } finally {
-      context.scratch.remove(traces); // the replay keeps the file open
+      traces.dispose(); // the replay keeps the file open
     }
   }
   const outcome = await open(context, target, directory, { crash: { mode: "record" } });

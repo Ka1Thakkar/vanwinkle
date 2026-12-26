@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  chmodSync, closeSync, existsSync, fstatSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  chmodSync, closeSync, copyFileSync, existsSync, fstatSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, writeSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { firstDifferentFile, type Scratch } from "../files.ts";
 import { stableLabel, type CrashEvent } from "./instrument.ts";
@@ -56,12 +57,27 @@ export async function recorderLibrary(cacheDirectory: string): Promise<string> {
   return library;
 }
 
+/** What separates libraries in LD_PRELOAD (both) and DYLD_INSERT_LIBRARIES (the colon). There is no way to quote them. */
+const UNLOADABLE = /[\s:]/;
+
+/** Whether a program failed because it could not load the recorder, rather than by itself. */
+export function recorderRejected(recording: Recording, stderr: string): boolean {
+  return process.platform === "darwin" && stderr.includes("could not be loaded") && stderr.includes(basename(recording.library));
+}
+
+/** The library is copied next to the trace when its own path cannot be used. */
 export function recordingEnvironment(recording: Recording, workDir: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const preload = process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
   closeSync(openSync(recording.trace, "a"));
+  let { library } = recording;
+  if (UNLOADABLE.test(library)) {
+    library = join(dirname(recording.trace), basename(library));
+    if (UNLOADABLE.test(library)) throw new Unrecorded(`the recorder cannot be loaded from a path with a space or a colon, and both the cache and ${tmpdir()} have one`);
+    copyFileSync(recording.library, library);
+  }
   return {
     ...env,
-    [preload]: [recording.library, ...(env[preload] ? [env[preload]] : [])].join(":"),
+    [preload]: [library, ...(env[preload] ? [env[preload]] : [])].join(":"),
     VANWINKLE_RECORD_ROOT: realpathSync(workDir),
     VANWINKLE_RECORD_TRACE: realpathSync(recording.trace),
   };
