@@ -23,6 +23,7 @@ library, run through [commands](#apps-in-any-language), with the same checks.
 | `path-independence` | Does skipping releases give the same result as installing every one? |
 | `retreat` | Does every older release refuse a newer database without touching it? |
 | `crash` | If the upgrade is killed at any point, can the target finish it, and can the old release still open the file safely? |
+| `power-loss` | The same, if the power goes and writes that were not synced are lost? [Off by default.](#losing-power) |
 
 With the Node runtime, crash points are every SQL action outside a transaction, every write the app
 makes to files next to the database, every close, and a sample of points
@@ -31,7 +32,7 @@ database and no write was seen (another process did it, say), the check fails
 instead of passing untested. vanwinkle records one upgrade run, then reruns it
 once per point in a fresh process that kills itself (SIGKILL) at that point.
 Commands are crashed [another way](#apps-in-any-language). Both test process
-crashes, not power loss.
+crashes; [losing power](#losing-power) is a check of its own.
 
 An app that migrates in autocommit mode makes every statement a crash point,
 which can mean thousands of runs. `crash: { maxPoints: 40 }` caps the points
@@ -162,6 +163,37 @@ left. If it does not, the crash check is reported as not run, with the reason,
 and asking for it with `--checks crash` fails.
 
 `deterministic` and `walPending` are not available with commands.
+
+### Losing power
+
+A killed process loses nothing it already wrote. Losing power also loses what
+was not synced to disk. The `power-loss` check covers that, and is off unless
+you ask for it, with `--checks power-loss` or in the config:
+
+```ts
+crash: { powerLoss: true },
+```
+
+It records the upgrade as the `crash` check does for commands, with either
+runtime, so it needs a C compiler and has the same blind spots. Then it rebuilds
+what a disk could hold just before each sync, around each rename and delete,
+and at the end:
+
+- Unsynced writes may be missing: all of them, all but one file's, or the first
+  or last half of one file's.
+- A created, renamed or deleted name is only certain once its directory is
+  synced. Names reach the disk in the order they changed.
+
+This catches `PRAGMA synchronous = OFF`, and a file that is renamed over the
+database before it is synced, which can leave an empty database. SQLite's
+defaults pass in every journal mode. With `synchronous = NORMAL` in WAL mode,
+the last commits can be lost, which is fine as long as the upgrade can run
+again.
+
+It is a model, not a real disk. It tests a few states at each moment, not every
+combination, and leaves out torn sectors, disks that ignore a sync, and file
+systems that reorder renames. On macOS a plain `fsync` counts as a sync, though
+the drive may still hold the data in its cache.
 
 ### Drizzle
 
@@ -324,10 +356,10 @@ Crafting Crash-Consistent Applications* (OSDI 2014)](https://www.usenix.org/conf
 introduces ALICE, a framework for finding application crash-consistency bugs.
 vanwinkle tests commands in that way: it records an upgrade's file operations
 and replays prefixes of them to construct crash states. Node releases are
-instead rerun with SIGKILL at selected points. Both test process crashes, not
-power loss or filesystem persistence guarantees. Opt-in power-loss testing,
-which would explore dropped or reordered unsynced writes, is planned and not
-implemented.
+instead rerun with SIGKILL at selected points. The opt-in `power-loss` check
+drops unsynced writes from the same recording, under a simpler model than
+ALICE's: names reach the disk in order, and a few subsets of the writes stand
+for all of them.
 
 ## Development
 

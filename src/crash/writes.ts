@@ -84,14 +84,16 @@ export function recordingEnvironment(recording: Recording, workDir: string, env:
 }
 
 /** One recorded change. Paths start with a slash, below the work directory. */
-interface Change {
+export interface Change {
   /**
    * C created, T size set, W data written, P whole file replaced, M mode,
    * R renamed, E two names exchanged, L hard link, S symbolic link,
-   * U removed, D directory made.
+   * U removed, D directory made, F file or directory synced, A all synced.
    */
   readonly op: string;
   readonly mode: number;
+  /** W: synced as it was written. P: a new file whose data was complete elsewhere. */
+  readonly durable: boolean;
   readonly path: string;
   /** Where to, for R, E and L; what a symbolic link says. */
   readonly second: string;
@@ -125,7 +127,7 @@ function readTrace(fd: number): Change[] {
     if (data + length > size || !readFully(fd, names, at + HEADER)) throw new Unrecorded("the recording is damaged (is the disk full?)");
     const split = header.readUInt32LE(12);
     changes.push({
-      op: String.fromCharCode(header.readUInt32LE(4)), mode: header.readUInt32LE(8),
+      op: String.fromCharCode(header.readUInt32LE(4)), mode: header.readUInt32LE(8), durable: header.readUInt32LE(20) !== 0,
       path: names.toString("utf8", 0, split), second: names.toString("utf8", split),
       offset: Number(header.readBigInt64LE(24)), at: data, length,
     });
@@ -148,12 +150,15 @@ export class Unrecorded extends Error {
 /** Rebuilds the states of a recorded run, in order. */
 export class Replay {
   readonly events: readonly CrashEvent[];
+  /** What changed something, and what synced it, in order. */
+  readonly changes: readonly Change[];
+  /** Where the recorded run had its files. */
+  readonly recorded: string;
   readonly #changes: readonly Change[];
   /** For each event, how many changes come before the crash. */
   readonly #ends: readonly number[] = [];
   readonly #fd: number;
   readonly #root: string = "";
-  readonly #recorded: string;
   readonly #scratch: Scratch;
   #done = 0;
 
@@ -164,7 +169,7 @@ export class Replay {
    */
   constructor(scratch: Scratch, database: string, trace: string, start: string, finish: string) {
     this.#scratch = scratch;
-    this.#recorded = realpathSync(finish);
+    this.recorded = realpathSync(finish);
     this.#fd = openSync(trace, "r");
     try {
       const begin = () => {
@@ -172,16 +177,22 @@ export class Replay {
         rmSync(join(directory, `${database}-shm`), { force: true });
         return directory;
       };
-      this.#changes = readTrace(this.#fd).filter((change) => !change.path.endsWith("-shm"));
+      const recording = readTrace(this.#fd).filter((change) => !change.path.endsWith("-shm"));
+      const syncs = (change: Change) => change.op === "F" || change.op === "A";
+      this.#changes = recording.filter((change) => !syncs(change));
       const whole = begin();
       const ends: number[] = [];
+      const effective = new Set<Change>();
       for (const [index, change] of this.#changes.entries()) {
-        if (this.#apply(change, whole)) ends.push(index + 1);
+        if (!this.#apply(change, whole)) continue;
+        ends.push(index + 1);
+        effective.add(change);
       }
       const file = firstDifferentFile(finish, whole);
       if (file) throw new Unrecorded("vanwinkle did not see everything it wrote", file);
       scratch.remove(whole);
       this.#ends = ends;
+      this.changes = recording.filter((change) => syncs(change) || effective.has(change));
       this.events = this.#describe();
       this.#root = begin();
     } catch (error) {
@@ -218,7 +229,7 @@ export class Replay {
       return {
         index,
         kind: change.op === "W" ? "write" : "fs",
-        label: stableLabel(describeChange(change)),
+        label: stableLabel(`after ${describeChange(change)}`),
         inTransaction: change.op === "W" && !last,
         files: [change.path, ...(two ? [change.second] : [])].map(stableLabel),
       };
@@ -251,14 +262,14 @@ export class Replay {
           return true;
         case "T":
           if (stat?.size === change.offset) return false;
-          this.#edit(path, change, (fd) => ftruncateSync(fd, change.offset));
+          this.#edit(path, change);
           return true;
         case "W":
-          this.#edit(path, change, (fd) => this.#copyData(change, fd));
+          this.#edit(path, change);
           return true;
         case "P":
           if (stat && this.#holds(path, change)) return false;
-          this.#edit(path, change, (fd) => { ftruncateSync(fd, 0); this.#copyData(change, fd); });
+          this.#edit(path, change);
           return true;
         case "M":
           if (stat && (stat.mode & 0o7777) === change.mode) return false;
@@ -279,7 +290,7 @@ export class Replay {
           return true;
         case "S":
           // A link into the work directory has to lead into the copy.
-          symlinkSync(change.second.startsWith(`${this.#recorded}/`) ? root + change.second.slice(this.#recorded.length) : change.second, path);
+          symlinkSync(change.second.startsWith(`${this.recorded}/`) ? root + change.second.slice(this.recorded.length) : change.second, path);
           return true;
         case "U":
           if (!stat) return false;
@@ -300,15 +311,21 @@ export class Replay {
   }
 
   /** Opens a file for changing, even one whose mode no longer allows it, or that appeared without a recorded creation. */
-  #edit(path: string, change: Change, edit: (fd: number) => void): void {
+  #edit(path: string, change: Change): void {
     const stat = lstatSync(path, { throwIfNoEntry: false });
     const locked = stat && (stat.mode & 0o600) !== 0o600;
     if (locked) chmodSync(path, stat.mode | 0o600);
     if (!stat && !existsSync(dirname(path))) throw Object.assign(new Error("no directory"), { code: "ENOENT" });
     const fd = openSync(path, stat ? "r+" : "wx+");
-    try { edit(fd); } finally { closeSync(fd); }
+    try { this.write(change, fd); } finally { closeSync(fd); }
     if (locked) chmodSync(path, stat.mode);
     else if (!stat && change.mode) chmodSync(path, change.mode);
+  }
+
+  /** Makes a change to a file's data (T, W or P) through a descriptor. */
+  write(change: Change, fd: number): void {
+    if (change.op !== "W") ftruncateSync(fd, change.op === "T" ? change.offset : 0);
+    if (change.op !== "T") this.#copyData(change, fd);
   }
 
   #copyData(change: Change, fd: number): void {
@@ -329,18 +346,21 @@ export class Replay {
   }
 }
 
-function describeChange({ op, path, second, offset, length, mode }: Change): string {
+/** What a change does, to go after "before" or "after". */
+export function describeChange({ op, path, second, offset, length, mode }: Change): string {
   switch (op) {
-    case "C": return `after creating ${path}`;
-    case "T": return `after setting the size of ${path} to ${offset}`;
-    case "W": return `after writing ${length} bytes at ${offset} to ${path}`;
-    case "P": return `after writing ${path}`;
-    case "M": return `after changing the mode of ${path} to ${mode.toString(8)}`;
-    case "R": return `after renaming ${path} → ${second}`;
-    case "E": return `after exchanging ${path} → ${second}`;
-    case "L": return `after linking ${path} → ${second}`;
-    case "S": return `after making the link ${path}`;
-    case "U": return `after deleting ${path}`;
-    default: return `after making the directory ${path}`;
+    case "C": return `creating ${path}`;
+    case "T": return `setting the size of ${path} to ${offset}`;
+    case "W": return `writing ${length} bytes at ${offset} to ${path}`;
+    case "P": return `writing ${path}`;
+    case "M": return `changing the mode of ${path} to ${mode.toString(8)}`;
+    case "R": return `renaming ${path} → ${second}`;
+    case "E": return `exchanging ${path} → ${second}`;
+    case "L": return `linking ${path} → ${second}`;
+    case "S": return `making the link ${path}`;
+    case "U": return `deleting ${path}`;
+    case "F": return path === "/" ? "syncing the directory" : `syncing ${path}`;
+    case "A": return "syncing everything";
+    default: return `making the directory ${path}`;
   }
 }

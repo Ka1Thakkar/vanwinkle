@@ -1,12 +1,12 @@
 import { join } from "node:path";
 import { isCommandRuntime, prepareRelease, type LoadedConfig, type Release } from "../config.ts";
-import type { Recording } from "../crash/writes.ts";
+import { recordingEnvironment, type Recording } from "../crash/writes.ts";
 import { runCommands } from "./command.ts";
 import { DEFAULT_TIMEOUT_MS, runChild, type ChildOutcome } from "./node.ts";
 import type { ChildJob } from "./protocol.ts";
 
 export type RunOptions = Partial<Pick<ChildJob, "op" | "probe" | "crash" | "abandon">> & {
-  /** Record the writes of a command (see `crash/writes.ts`). */
+  /** Record what the release writes (see `crash/writes.ts`). */
   readonly record?: Recording;
 };
 
@@ -20,9 +20,8 @@ export async function runRelease(loaded: LoadedConfig, release: Release, workDir
     return runCommands({ loaded, runtime, release, directory, workDir, op: options.op ?? "open", probe: options.probe, record: options.record, timeoutMs });
   }
   const { record, ...job } = options;
-  if (record) throw new Error("Only commands are recorded; the node runtime is instrumented instead");
   return runChild({
     configPath: loaded.path, releaseId: release.id, modulePath: module!, directory,
     dbPath: join(workDir, loaded.database), workDir, op: "open", ...job,
-  }, timeoutMs);
+  }, timeoutMs, record && recordingEnvironment(record, workDir, process.env));
 }
