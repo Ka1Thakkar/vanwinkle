@@ -9,6 +9,7 @@ import type { CrashEvent } from "./crash/instrument.ts";
 import { stableLabel } from "./crash/instrument.ts";
 import { appFiles, compareSidecars, extraFiles, hashDirectory, Scratch, sha256File, stateOf, UnreadableDatabase, type SidecarOptions } from "./files.ts";
 import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures } from "./fixtures.ts";
+import { PowerLoss } from "./crash/power.ts";
 import { recorderLibrary, recorderRejected, Replay, Unrecorded } from "./crash/writes.ts";
 import { capturedSubject, fixtureSubject, type UpgradeSubject } from "./subjects.ts";
 import { plainValue } from "./plain.ts";
@@ -17,10 +18,13 @@ import { runRelease, type RunOptions } from "./runtime/run.ts";
 import { GENERATED_UUID } from "./runtime/determinism.ts";
 import { compareStates, healthProblems, missingFunction, registerStandIns, type CompareOptions, type DatabaseState } from "./sqlite/inspect.ts";
 
-export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash"] as const;
+export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash", "power-loss"] as const;
 export type CheckName = (typeof CHECKS)[number];
 /** Checks that run once per fixture; the others report on the target or on releases. */
-export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash"];
+export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash", "power-loss"];
+/** Checks on states an interrupted upgrade leaves, whose findings name the point. */
+type Interruption = "crash" | "power-loss";
+const interrupts = (check: CheckName): check is Interruption => check === "crash" || check === "power-loss";
 
 export interface Finding {
   readonly check: CheckName | "fixtures";
@@ -28,7 +32,7 @@ export interface Finding {
   /** Fixture id, or `target` for checks on the target alone. */
   readonly fixture: string;
   readonly message: string;
-  /** For crash findings: the crash point. */
+  /** For crash and power-loss findings: where. */
   readonly point?: { readonly index: number; readonly label: string };
 }
 
@@ -56,7 +60,7 @@ export function parseFindingId(id: string): FindingTarget {
     throw new Error(`${id} is not a finding id from a check (expected check/fixture or crash/fixture/point)`);
   }
   const last = parts.at(-1)!;
-  const point = check === "crash" && parts.length > 2 && /^\d+$/.test(last) ? Number(last) : undefined;
+  const point = interrupts(check) && parts.length > 2 && /^\d+$/.test(last) ? Number(last) : undefined;
   const fixture = parts.slice(1, point === undefined ? undefined : -1).join("/");
   if (!fixture) throw new Error(`${id} names no fixture`);
   return { check, fixture, point };
@@ -111,10 +115,10 @@ interface Context {
   /** Files that belong to the database, by name. */
   readonly sidecars: readonly string[];
   readonly untested: Untested[];
-  /** Records what commands write, for the crash check; undefined with the node runtime. */
+  /** Records what releases write, for the power-loss check, and with commands for the crash check. Undefined when neither needs it. */
   readonly recorder?: string;
-  /** The crash check was asked for by name, so not being able to run it is a failure. */
-  readonly crashNamed: boolean;
+  /** Asked for by name, so not being able to run one is a failure. */
+  readonly named: ReadonlySet<CheckName>;
   readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number };
 }
 
@@ -124,17 +128,19 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   const loaded = await loadConfig(options.configPath);
   const commands = isCommandRuntime(loaded.config.runtime);
   const directory = fixturesDirectory(loaded, options.fixturesDir);
-  const enabled = new Set(options.only ? [options.only.check] : options.checks ?? CHECKS);
-  const crashNamed = options.only?.check === "crash" || (options.checks?.includes("crash") ?? false);
+  const named = new Set<CheckName>(options.only ? [options.only.check] : options.checks ?? []);
+  const enabled = options.only || options.checks ? named : new Set(CHECKS.filter((name) => name !== "power-loss" || loaded.config.crash?.powerLoss));
   let recorder: string | undefined;
   let noRecorder: string | undefined;
-  if (commands && enabled.has("crash")) {
+  const recorded = (["crash", "power-loss"] as const).filter((name) => enabled.has(name) && (commands || name === "power-loss"));
+  if (recorded.length) {
     try {
       recorder = await recorderLibrary(cacheDirectory(loaded));
     } catch (error) {
       noRecorder = (error as Error).message;
-      // Left out with a reason when every check runs, but asking for it by name must not pass.
-      if (crashNamed) throw new Error(`The crash check cannot run: ${noRecorder}`);
+      // Left out with a reason when every check runs, but asking for one by name must not pass.
+      const asked = recorded.find((name) => named.has(name));
+      if (asked) throw new Error(`The ${asked} check cannot run: ${noRecorder}`);
     }
   }
   const context: Context = {
@@ -143,7 +149,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     findings: [],
     enabled,
     recorder,
-    crashNamed,
+    named,
     jobs: options.jobs ?? Math.max(2, availableParallelism() - 1),
     only: options.only,
     sidecars: [...new Set([...(loaded.config.sidecars ?? []), ...(loaded.config.captured ?? []).flatMap((entry) => Object.keys(entry.sidecars ?? {}))])],
@@ -162,8 +168,8 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   }
   const usable = [...fixtures, ...captured.filter((subject) => subject.problems.length === 0)];
   // Narrowed to one fixture when it is one; findings on the target alone need them all.
-  const named = usable.filter((subject) => subject.id === options.only?.fixture);
-  const subjects = named.length ? named : usable;
+  const chosen = usable.filter((subject) => subject.id === options.only?.fixture);
+  const subjects = chosen.length ? chosen : usable;
   // Private data is only ever kept on request.
   const keep = options.keep && (options.keepPrivate || !subjects.some((subject) => subject.private)) ? options.keep : undefined;
   if (keep) context.scratch = new Scratch(keep);
@@ -180,7 +186,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
       if (golden) upgraded.push({ fixture, golden });
       for (const check of PER_FIXTURE) {
         if (check === "upgrade" || !context.enabled.has(check)) continue;
-        const reason = check === "crash" && noRecorder ? noRecorder : golden ? undefined : NO_DATABASE;
+        const reason = noRecorder && recorded.some((name) => name === check) ? noRecorder : golden ? undefined : NO_DATABASE;
         if (reason) context.untested.push({ check, fixture: fixture.id, reason });
       }
     }
@@ -420,7 +426,8 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
     }
   }
 
-  if (enabled.has("crash") && (context.recorder || !isCommandRuntime(loaded.config.runtime))) await checkCrashes(context, fixture, fixtureRelease, atBase, atGolden);
+  if (enabled.has("crash") && (context.recorder || !isCommandRuntime(loaded.config.runtime))) await checkInterruptions(context, "crash", fixture, fixtureRelease, atBase, atGolden);
+  if (enabled.has("power-loss") && context.recorder) await checkInterruptions(context, "power-loss", fixture, fixtureRelease, atBase, atGolden);
   return golden;
 }
 
@@ -573,6 +580,7 @@ async function checkRetreat(context: Context, golden: string): Promise<void> {
 
 // ---------------------------------------------------------------------------
 // Crash: Stage A stops a Node release at logical crash points, Stage B replays what a command wrote.
+// Power loss: Stage C replays only what was synced, and some of the rest.
 
 /** Out-of-transaction events and fs/close events always; a sample of in-transaction ones. */
 export function selectCrashPoints(events: readonly CrashEvent[], sample: number): CrashEvent[] {
@@ -620,12 +628,12 @@ interface RecordedUpgrade {
   close(): void;
 }
 
-/** Upgrades a copy of `start` once, noting every point where it can be crashed. Throws `Unrecorded` when a command's writes were not all seen. */
-async function recordUpgrade(context: Context, start: string, label: string): Promise<RecordedUpgrade | { readonly failed: ChildOutcome }> {
+/** Upgrades a copy of `start` once, noting every point where it can be interrupted. Throws `Unrecorded` when recorded writes were not all seen. */
+async function recordUpgrade(context: Context, check: Interruption, start: string, label: string): Promise<RecordedUpgrade | { readonly failed: ChildOutcome }> {
   const { loaded, recorder } = context;
   const { target } = loaded;
   const directory = context.scratch.copy(start, label);
-  if (recorder) {
+  if (recorder && (check === "power-loss" || isCommandRuntime(loaded.config.runtime))) {
     const traces = new Scratch(); // never kept, and in the system's temporary directory
     try {
       const record = { library: recorder, trace: join(traces.directory("trace"), "trace") };
@@ -634,7 +642,7 @@ async function recordUpgrade(context: Context, start: string, label: string): Pr
         if (recorderRejected(record, outcome.stderr)) throw new Unrecorded("a program it runs cannot load the recorder");
         return { failed: outcome };
       }
-      const replay = new Replay(context.scratch, loaded.database, record.trace, start, directory);
+      const replay = new (check === "crash" ? Replay : PowerLoss)(context.scratch, loaded.database, record.trace, start, directory);
       return {
         events: replay.events,
         crash: async (point, name) => ({ directory: replay.stateAt(point, name) }),
@@ -658,8 +666,9 @@ async function recordUpgrade(context: Context, start: string, label: string): Pr
   };
 }
 
-async function checkCrashes(
+async function checkInterruptions(
   context: Context,
+  check: Interruption,
   fixture: UpgradeSubject,
   fixtureRelease: Release,
   original: { readonly directory: string; readonly state: DatabaseState },
@@ -670,25 +679,26 @@ async function checkCrashes(
   const base = original.directory;
   const shownLabel = (point: CrashEvent) => pointLabel(context, point, fixture.private);
   const add = (severity: Finding["severity"], message: string, point?: CrashEvent): void => {
-    findings.push({ check: "crash", severity, fixture: fixture.id, message, ...(point ? { point: { index: point.index, label: shownLabel(point) } } : {}) });
+    findings.push({ check, severity, fixture: fixture.id, message, ...(point ? { point: { index: point.index, label: shownLabel(point) } } : {}) });
   };
   const why = (outcome: ChildOutcome) => describe(outcome, fixture.private);
 
+  const after = check === "crash" ? "after a crash" : "after losing power";
   let record: Awaited<ReturnType<typeof recordUpgrade>>;
   try {
-    record = await recordUpgrade(context, base, "record");
+    record = await recordUpgrade(context, check, base, "record");
   } catch (error) {
     if (!(error instanceof Unrecorded)) throw error;
     const reason = `${error.message}${error.file === undefined ? "" : `, starting with ${fileNames(context, [error.file], fixture.private)}`}; ${UNSEEN}`;
-    if (context.crashNamed) add("fail", `the crash check could not run: ${reason}`);
-    else context.untested.push({ check: "crash", fixture: fixture.id, reason });
+    if (context.named.has(check)) add("fail", `the ${check} check could not run: ${reason}`);
+    else context.untested.push({ check, fixture: fixture.id, reason });
     return;
   }
   if ("failed" in record) return add("fail", `recording the upgrade failed: ${why(record.failed)}`);
   const { events, crash } = record;
-  // A safety net: an upgrade that changes the database without one recorded write was not seen at all.
+  // A safety net (a recording has its own): an upgrade that changes the database without one recorded write was not seen at all.
   const writes = events.some((event) => event.kind === "write" || event.kind === "sql" || event.kind === "run" || event.files?.includes(`/${loaded.database}`));
-  if (!writes && compareStates(original.state, golden.state).length) {
+  if (check === "crash" && !writes && compareStates(original.state, golden.state).length) {
     add("fail", "the upgrade changed the database, but vanwinkle saw no write, so it cannot crash it there (does another process or another SQLite library do the writing?)");
   }
   const selected = selectCrashPoints(events, loaded.config.crash?.sampleInTransaction ?? 3);
@@ -708,7 +718,7 @@ async function checkCrashes(
   let reached = 0;
 
   await mapLimit(points, context.jobs, async (point) => {
-    const stopped = await crash(point, `crash-${point.index}`);
+    const stopped = await crash(point, `${check}-${point.index}`);
     if ("missed" in stopped) {
       return add("warn", `crash point was not reached, so it was not tested; the upgrade may not be deterministic (${why(stopped.missed)})`, point);
     }
@@ -727,17 +737,17 @@ async function checkCrashes(
     const recovered = context.scratch.copy(crashed, "recover");
     const recovery = await open(context, target, recovered);
     if (recovery.result.status !== "ok") {
-      add("fail", `after a crash, ${target.id} cannot open the database: ${why(recovery)}`, point);
+      add("fail", `${after}, ${target.id} cannot open the database: ${why(recovery)}`, point);
     } else {
-      const now = stateOr(context, recovered, (problem) => add("fail", `after a crash and reopen, ${problem}`, point));
+      const now = stateOr(context, recovered, (problem) => add("fail", `${after} and reopen, ${problem}`, point));
       for (const difference of now ? differencesBetween(context, golden, { directory: recovered, state: now }, acrossRuns(context)) : []) {
-        add("fail", `after a crash and reopen, the database differs from an uninterrupted upgrade: ${difference}`, point);
+        add("fail", `${after} and reopen, the database differs from an uninterrupted upgrade: ${difference}`, point);
       }
       const { added: litter, missing } = fileChanges(context, golden.directory, recovered);
       const shown = (names: readonly string[]) => fileNames(context, names, fixture.private);
       if (missing.length) add("warn", `files an uninterrupted upgrade leaves are missing after recovery: ${shown(missing)}`, point);
       if (litter.length) {
-        const twice = await litterAfterSecondCrash(context, crashed, point, golden.directory);
+        const twice = check === "crash" && await litterAfterSecondCrash(context, crashed, point, golden.directory);
         if (twice && twice.length > litter.length) {
           add("fail", `files pile up: ${litter.length} left behind after one crash here and recovery, ${twice.length} after two (${shown(twice)}); every interrupted upgrade adds more`, point);
         } else {
@@ -787,7 +797,7 @@ async function litterAfterSecondCrash(context: Context, crashed: string, point: 
   const { loaded } = context;
   let record: Awaited<ReturnType<typeof recordUpgrade>>;
   try {
-    record = await recordUpgrade(context, crashed, "record-again");
+    record = await recordUpgrade(context, "crash", crashed, "record-again");
   } catch (error) {
     if (error instanceof Unrecorded) return undefined;
     throw error;

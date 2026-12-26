@@ -16,7 +16,7 @@ export interface ChildOutcome {
 export const DEFAULT_TIMEOUT_MS = 60_000;
 
 /** Runs one release against one database file in a fresh Node process. */
-export async function runChild(job: Omit<ChildJob, "resultPath">, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<ChildOutcome> {
+export async function runChild(job: Omit<ChildJob, "resultPath">, timeoutMs = DEFAULT_TIMEOUT_MS, env?: NodeJS.ProcessEnv): Promise<ChildOutcome> {
   const scratch = trackedDirectory(join(tmpdir(), "vanwinkle-job-"));
   const resultPath = join(scratch, "result.json");
   const jobPath = join(scratch, "job.json");
@@ -27,6 +27,7 @@ export async function runChild(job: Omit<ChildJob, "resultPath">, timeoutMs = DE
       const child = spawn(process.execPath, ["--no-warnings", childEntry, jobPath], {
         stdio: ["ignore", "ignore", "pipe"],
         cwd: job.workDir,
+        env,
       });
       trackChild(child);
       let stderr = "";

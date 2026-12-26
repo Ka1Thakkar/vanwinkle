@@ -195,6 +195,11 @@ export interface Config {
      * point.
      */
     readonly maxPoints?: number;
+    /**
+     * Run the `power-loss` check with the others: what is left when the power
+     * goes, and writes that were not synced are lost. Off by default.
+     */
+    readonly powerLoss?: boolean;
   };
 }
 

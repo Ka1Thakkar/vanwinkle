@@ -6,6 +6,8 @@
  * under VANWINKLE_RECORD_ROOT appends one record, with the data, to
  * VANWINKLE_RECORD_TRACE. A killed process loses nothing it already handed to
  * the kernel, so what a crash can leave behind is a prefix of that trace.
+ * Calls that force changes to disk are recorded too, for what losing power
+ * can leave behind.
  *
  * A record is written with one append, after the call and before it returns.
  * So changes ordered by a lock, a pipe or a thread join are in the trace in
@@ -35,6 +37,7 @@
 #ifdef __APPLE__
 #include <copyfile.h>
 #include <sys/clonefile.h>
+extern int fdatasync(int); /* exists, but no header declares it */
 /* Calls made from this library are not interposed, so the plain name is the real function. */
 #define REAL(name) name
 #define HOOK_AS(id, target, ret, params) \
@@ -71,7 +74,7 @@ struct record {
   uint32_t mode;
   uint32_t path_length;
   uint32_t second_length;
-  uint32_t unused;
+  uint32_t durable; /* W: on disk when the call returned. P: a new name for data that was complete elsewhere. */
   int64_t offset;
   uint64_t data_length;
 };
@@ -116,12 +119,12 @@ static const char *inside(const char *path) {
   return strncmp(path, root, root_length) == 0 && path[root_length] == '/' ? path + root_length : NULL;
 }
 
-static void emit(char op, const char *path, const char *second, uint32_t mode, int64_t offset, const struct iovec *data, int count, size_t length) {
+static void emit_as(uint32_t durable, char op, const char *path, const char *second, uint32_t mode, int64_t offset, const struct iovec *data, int count, size_t length) {
   /* A program may have closed our descriptor and got its number for a file of its own. */
   struct stat st;
   if (trace < 0 || fstat(trace, &st) != 0 || st.st_dev != trace_device || st.st_ino != trace_inode) open_trace();
   if (trace < 0) return;
-  struct record header = { MAGIC, (uint32_t)op, mode, (uint32_t)strlen(path), second ? (uint32_t)strlen(second) : 0, 0, offset, length };
+  struct record header = { MAGIC, (uint32_t)op, mode, (uint32_t)strlen(path), second ? (uint32_t)strlen(second) : 0, durable, offset, length };
   struct iovec small[8], *parts = small;
   if (count > 5 && !(parts = malloc((size_t)(count + 3) * sizeof *parts))) return;
   parts[0] = (struct iovec){ &header, sizeof header };
@@ -146,19 +149,25 @@ static void emit(char op, const char *path, const char *second, uint32_t mode, i
   if (parts != small) free(parts);
 }
 
-/* The path of an open regular file that still has a name under the root. */
-static const char *descriptor_path(int fd, char *buffer, struct stat *st) {
-  if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode) || st->st_nlink == 0) return NULL;
+#define emit(...) emit_as(0, __VA_ARGS__)
+
+static int name_of(int fd, char *buffer) {
 #ifdef __APPLE__
-  if (fcntl(fd, F_GETPATH, buffer) != 0) return NULL;
+  if (fcntl(fd, F_GETPATH, buffer) != 0) return 0;
 #else
   char link[64];
   snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
   ssize_t length = readlink(link, buffer, PATH_MAX - 1);
-  if (length <= 0) return NULL;
+  if (length <= 0) return 0;
   buffer[length] = 0;
 #endif
-  return inside(buffer);
+  return 1;
+}
+
+/* The path of an open regular file that still has a name under the root. */
+static const char *descriptor_path(int fd, char *buffer, struct stat *st) {
+  if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode) || st->st_nlink == 0) return NULL;
+  return name_of(fd, buffer) ? inside(buffer) : NULL;
 }
 
 /* An absolute path whose directories are resolved, but not its last part. */
@@ -194,7 +203,7 @@ static int resolve(int dirfd, const char *path, char *out) {
 }
 
 /* The whole file as it is now, as one change. */
-static void put(const char *path, const char *relative) {
+static void put(const char *path, const char *relative, uint32_t durable) {
   int fd = REAL(open)(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return;
   struct stat st;
@@ -203,18 +212,18 @@ static void put(const char *path, const char *relative) {
     void *data = size ? mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0) : NULL;
     if (data != MAP_FAILED) {
       struct iovec part = { data, size };
-      emit('P', relative, NULL, st.st_mode & 07777, 0, &part, size ? 1 : 0, size);
+      emit_as(durable, 'P', relative, NULL, st.st_mode & 07777, 0, &part, size ? 1 : 0, size);
       if (size) munmap(data, size);
     }
   }
   close(fd);
 }
 
-static void put_descriptor(int fd) {
+static void put_descriptor(int fd, uint32_t durable) {
   char buffer[PATH_MAX];
   struct stat st;
   const char *relative = descriptor_path(fd, buffer, &st);
-  if (relative) put(buffer, relative);
+  if (relative) put(buffer, relative, durable);
 }
 
 static void wrote(int fd, off_t offset, const struct iovec *data, int count, ssize_t length) {
@@ -226,7 +235,8 @@ static void wrote(int fd, off_t offset, const struct iovec *data, int count, ssi
   if (relative) {
     /* Without an offset of its own, the write ended where the descriptor is now. */
     if (offset < 0) offset = lseek(fd, 0, SEEK_CUR) - length;
-    emit('W', relative, NULL, st.st_mode & 07777, offset, data, count, (size_t)length);
+    int flags = fcntl(fd, F_GETFL);
+    emit_as(flags != -1 && (flags & (O_SYNC | O_DSYNC)) != 0, 'W', relative, NULL, st.st_mode & 07777, offset, data, count, (size_t)length);
   }
   errno = saved;
 }
@@ -287,7 +297,8 @@ static void moved(int from_dir, const char *from, int to_dir, const char *to, in
     const char *was = inside(source), *now = inside(target);
     if (exchanged && (was || now)) emit('E', was ? was : "", now ? now : "", 0, 0, NULL, 0, 0);
     else if (was && now) emit('R', was, now, 0, 0, NULL, 0, 0);
-    else if (now) put(target, now);
+    /* Whether it was synced where it came from is not known, so it counts as synced. */
+    else if (now) put(target, now, 1);
     else if (was) emit('U', was, NULL, 0, 0, NULL, 0, 0);
   }
   errno = saved;
@@ -301,7 +312,7 @@ static void linked(int from_dir, const char *from, int to_dir, const char *to, i
     const char *existing = resolve(from_dir, from, source) ? source : NULL;
     if (existing && follow) existing = realpath(source, real);
     if (existing && inside(existing)) emit('L', inside(existing), inside(target), 0, 0, NULL, 0, 0);
-    else put(target, inside(target));
+    else put(target, inside(target), 1);
   }
   errno = saved;
 }
@@ -315,11 +326,11 @@ static void symlinked(const char *content, int dirfd, const char *path) {
 }
 
 #ifdef __APPLE__
-static void put_path(int dirfd, const char *path) {
+static void put_path(int dirfd, const char *path, uint32_t durable) {
   if (!recording()) return;
   int saved = errno;
   char buffer[PATH_MAX], real[PATH_MAX];
-  if (resolve(dirfd, path, buffer) && realpath(buffer, real) && inside(real)) put(real, inside(real));
+  if (resolve(dirfd, path, buffer) && realpath(buffer, real) && inside(real)) put(real, inside(real), durable);
   errno = saved;
 }
 #endif
@@ -331,6 +342,19 @@ static void mode_changed(int fd) {
   struct stat st;
   const char *relative = descriptor_path(fd, buffer, &st);
   if (relative) emit('M', relative, NULL, st.st_mode & 07777, 0, NULL, 0, 0);
+  errno = saved;
+}
+
+/* F: this file's data, or this directory's names, are on disk. */
+static void synced(int fd) {
+  if (!recording()) return;
+  int saved = errno;
+  char buffer[PATH_MAX];
+  struct stat st;
+  if (fstat(fd, &st) == 0 && st.st_nlink > 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) && name_of(fd, buffer)) {
+    const char *relative = strcmp(buffer, root) == 0 ? "/" : inside(buffer);
+    if (relative) emit('F', relative, NULL, 0, 0, NULL, 0, 0);
+  }
   errno = saved;
 }
 
@@ -398,6 +422,16 @@ HOOK(ssize_t, pwrite, (int fd, const void *data, size_t length, off_t offset)) {
   struct iovec part = { (void *)data, length };
   wrote(fd, offset, &part, 1, done);
   return done;
+}
+HOOK(int, fsync, (int fd)) {
+  int result = REAL(fsync)(fd);
+  if (result == 0) synced(fd);
+  return result;
+}
+HOOK(int, fdatasync, (int fd)) {
+  int result = REAL(fdatasync)(fd);
+  if (result == 0) synced(fd);
+  return result;
 }
 HOOK(int, ftruncate, (int fd, off_t length)) {
   int result = REAL(ftruncate)(fd, length);
@@ -508,27 +542,37 @@ HOOK(int, renameatx_np, (int from_dir, const char *from, int to_dir, const char 
 }
 HOOK(int, clonefile, (const char *from, const char *to, uint32_t flags)) {
   int result = clonefile(from, to, flags);
-  if (result == 0) put_path(AT_FDCWD, to);
+  if (result == 0) put_path(AT_FDCWD, to, 1);
   return result;
 }
 HOOK(int, clonefileat, (int from_dir, const char *from, int to_dir, const char *to, uint32_t flags)) {
   int result = clonefileat(from_dir, from, to_dir, to, flags);
-  if (result == 0) put_path(to_dir, to);
+  if (result == 0) put_path(to_dir, to, 1);
   return result;
 }
 HOOK(int, fclonefileat, (int from, int to_dir, const char *to, uint32_t flags)) {
   int result = fclonefileat(from, to_dir, to, flags);
-  if (result == 0) put_path(to_dir, to);
+  if (result == 0) put_path(to_dir, to, 1);
   return result;
 }
 HOOK(int, copyfile, (const char *from, const char *to, copyfile_state_t state, copyfile_flags_t flags)) {
   int result = copyfile(from, to, state, flags);
-  if (result == 0 && to) put_path(AT_FDCWD, to);
+  if (result == 0 && to) put_path(AT_FDCWD, to, (flags & (COPYFILE_CLONE | COPYFILE_CLONE_FORCE)) != 0);
   return result;
 }
 HOOK(int, fcopyfile, (int from, int to, copyfile_state_t state, copyfile_flags_t flags)) {
   int result = fcopyfile(from, to, state, flags);
-  if (result == 0 && recording()) { int saved = errno; put_descriptor(to); errno = saved; }
+  if (result == 0 && recording()) { int saved = errno; put_descriptor(to, 0); errno = saved; }
+  return result;
+}
+
+HOOK(int, fcntl, (int fd, int command, ...)) {
+  va_list list;
+  va_start(list, command);
+  void *argument = va_arg(list, void *);
+  va_end(list);
+  int result = fcntl(fd, command, argument);
+  if (result != -1 && (command == F_FULLFSYNC || command == F_BARRIERFSYNC)) synced(fd);
   return result;
 }
 
@@ -604,7 +648,7 @@ HOOK(ssize_t, pwritev, (int fd, const struct iovec *parts, int count, off_t offs
 }
 HOOK(int, fallocate, (int fd, int mode, off_t offset, off_t length)) {
   int result = REAL(fallocate)(fd, mode, offset, length);
-  if (result == 0) { if (mode) put_descriptor(fd); else resized(fd); }
+  if (result == 0) { if (mode) put_descriptor(fd, 0); else resized(fd); }
   return result;
 }
 HOOK(int, posix_fallocate, (int fd, off_t offset, off_t length)) {
@@ -628,9 +672,18 @@ HOOK(int, ioctl, (int fd, ioctl_request request, ...)) {
   void *argument = va_arg(list, void *);
   va_end(list);
   int result = REAL(ioctl)(fd, request, argument);
-  if (result == 0 && ((unsigned int)request == FICLONE || (unsigned int)request == FICLONERANGE) && recording()) put_descriptor(fd);
+  if (result == 0 && ((unsigned int)request == FICLONE || (unsigned int)request == FICLONERANGE) && recording()) put_descriptor(fd, 1);
   return result;
 }
+/* A: everything is on disk. */
+static void all_synced(void) {
+  if (!recording()) return;
+  int saved = errno;
+  emit('A', "/", NULL, 0, 0, NULL, 0, 0);
+  errno = saved;
+}
+HOOK(void, sync, (void)) { REAL(sync)(); all_synced(); }
+HOOK(int, syncfs, (int fd)) { int result = REAL(syncfs)(fd); if (result == 0) all_synced(); return result; }
 /* libuv and Rust reach copy_file_range this way. */
 HOOK(long, syscall, (long number, ...)) {
   va_list list;
@@ -645,6 +698,11 @@ HOOK(long, syscall, (long number, ...)) {
     return done;
   }
 #endif
+  if (number == SYS_fsync || number == SYS_fdatasync) {
+    long result = REAL(syscall)(number, a);
+    if (result == 0) synced((int)a);
+    return result;
+  }
   return REAL(syscall)(number, a, b, c, d, e, f);
 }
 
@@ -668,13 +726,13 @@ HOOK(FILE *, fopen, (const char *path, const char *mode)) {
 HOOK(int, fflush, (FILE *file)) {
   int result = REAL(fflush)(file);
   int saved = errno, fd = writes(file);
-  if (fd >= 0) put_descriptor(fd);
+  if (fd >= 0) put_descriptor(fd, 0);
   errno = saved;
   return result;
 }
 HOOK(int, fclose, (FILE *file)) {
   int saved = errno, fd = writes(file);
-  if (fd >= 0) { REAL(fflush)(file); put_descriptor(fd); }
+  if (fd >= 0) { REAL(fflush)(file); put_descriptor(fd, 0); }
   errno = saved;
   return REAL(fclose)(file);
 }
@@ -720,7 +778,7 @@ HOOK(int, ftruncate64, (int fd, off64_t length)) { int result = REAL(ftruncate64
 HOOK(int, truncate64, (const char *path, off64_t length)) { int result = REAL(truncate64)(path, length); if (result == 0) resized_path(path); return result; }
 HOOK(int, fallocate64, (int fd, int mode, off64_t offset, off64_t length)) {
   int result = REAL(fallocate64)(fd, mode, offset, length);
-  if (result == 0) { if (mode) put_descriptor(fd); else resized(fd); }
+  if (result == 0) { if (mode) put_descriptor(fd, 0); else resized(fd); }
   return result;
 }
 HOOK(int, posix_fallocate64, (int fd, off64_t offset, off64_t length)) { int result = REAL(posix_fallocate64)(fd, offset, length); if (result == 0) resized(fd); return result; }
