@@ -26,6 +26,7 @@ library, run through [commands](#apps-in-any-language), with the same checks.
 | `power-loss` | The same, if the power goes and writes that were not synced are lost? [Off by default.](#losing-power) |
 | `disk-full` | If the disk fills up during the upgrade, does the app notice, and can it finish once there is room? [Off by default.](#running-out-of-disk-space) |
 | `two-copies` | If two copies of the app upgrade the same database at once, does it end up as one upgrade would leave it? [Off by default.](#two-copies-at-once) |
+| `read-only` | If the app may not write to the database, does it say so, and is the data still there afterwards? [Off by default.](#read-only-databases) |
 | `sqlite-versions` | Does the upgrade work, and give the same result, on [the other SQLite versions you list](#other-sqlite-versions)? |
 
 With the Node runtime, crash points are every SQL action outside a transaction, every write the app
@@ -35,8 +36,9 @@ database and no write was seen (another process did it, say), the check fails
 instead of passing untested. vanwinkle records one upgrade run, then reruns it
 once per point in a fresh process that kills itself (SIGKILL) at that point.
 Commands are crashed [another way](#apps-in-any-language). Both test process
-crashes; [losing power](#losing-power), [a full disk](#running-out-of-disk-space)
-and [a second copy of the app](#two-copies-at-once) are checks of their own.
+crashes; [losing power](#losing-power), [a full disk](#running-out-of-disk-space),
+[a second copy of the app](#two-copies-at-once) and
+[a read-only database](#read-only-databases) are checks of their own.
 
 An app that migrates in autocommit mode makes every statement a crash point,
 which can mean thousands of runs. `crash: { maxPoints: 40 }` caps the points
@@ -264,6 +266,34 @@ give the same name. Read the version again after `BEGIN IMMEDIATE` to be safe.
 Both copies are the target release; an old one that is still open is not
 tested. SQLite's usual locks are the only ones vanwinkle knows, not those of
 other VFSes such as `unix-dotfile`.
+
+### Read-only databases
+
+A database restored from a backup, or kept in a folder that belongs to someone
+else, may not be writable. The `read-only` check covers that, and is off unless
+you ask for it, with `--checks read-only` or in the config:
+
+```ts
+crash: { readOnly: true },
+```
+
+It upgrades each fixture three times without write permission: to the database
+and its journals, to the directory (so SQLite cannot make a journal), and to
+everything. Then it gives the permission back, also to journals SQLite made in
+the meantime, which get the mode of the database.
+
+- The release may fail, which is the right thing to do. If it reports no error,
+  the upgrade has to be complete.
+- Once it can write again, the target has to finish the upgrade, and the old
+  release has to refuse the database or find its data intact.
+- Files left behind are a warning, and a failure if a second try leaves more.
+
+This catches an app that takes a database it cannot write for a broken one and
+starts over with an empty one, and one that swallows the error.
+
+It needs no compiler. It uses file permissions, not a read-only file system, so
+an app that owns the files can give itself permission again; then the upgrade
+has to work. Root may write anyway, so the check does not run as root.
 
 ### Other SQLite versions
 

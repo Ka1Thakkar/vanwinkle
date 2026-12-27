@@ -8,7 +8,7 @@ import { setTimeout as setTimer } from "node:timers/promises";
 import { cacheDirectory, isCommandRuntime, loadConfig, type LoadedConfig, type Release } from "./config.ts";
 import type { CrashEvent } from "./crash/instrument.ts";
 import { stableLabel } from "./crash/instrument.ts";
-import { appFiles, compareSidecars, extraFiles, hashDirectory, Scratch, sha256File, stateOf, UnreadableDatabase, type SidecarOptions } from "./files.ts";
+import { appFiles, compareSidecars, extraFiles, hashDirectory, makeReadOnly, Scratch, sha256File, stateOf, UnreadableDatabase, type SidecarOptions } from "./files.ts";
 import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures } from "./fixtures.ts";
 import { PowerLoss } from "./crash/power.ts";
 import { firstRefused, Gate, recorderLibrary, recorderRejected, Replay, Unrecorded, type Recording } from "./crash/writes.ts";
@@ -20,13 +20,13 @@ import { GENERATED_UUID } from "./runtime/determinism.ts";
 import { libraryRejected, prepareEngine, writtenBy, type Engine } from "./sqlite/engines.ts";
 import { compareStates, healthProblems, missingFunction, registerStandIns, type CompareOptions, type DatabaseState } from "./sqlite/inspect.ts";
 
-export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash", "power-loss", "disk-full", "two-copies", "sqlite-versions"] as const;
+export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash", "power-loss", "disk-full", "two-copies", "read-only", "sqlite-versions"] as const;
 export type CheckName = (typeof CHECKS)[number];
 /** Checks that run once per fixture; the others report on the target or on releases. */
-export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash", "power-loss", "disk-full", "two-copies", "sqlite-versions"];
+export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash", "power-loss", "disk-full", "two-copies", "read-only", "sqlite-versions"];
 /** Checks on states an interrupted upgrade leaves, whose findings name the point. */
-type Interruption = "crash" | "power-loss" | "disk-full";
-const interrupts = (check: CheckName): check is Interruption => check === "crash" || check === "power-loss" || check === "disk-full";
+type Interruption = "crash" | "power-loss" | "disk-full" | "read-only";
+const interrupts = (check: CheckName): check is Interruption => check === "crash" || check === "power-loss" || check === "disk-full" || check === "read-only";
 /** Checks whose findings name a point of the upgrade. */
 const hasPoints = (check: CheckName) => interrupts(check) || check === "two-copies";
 
@@ -36,7 +36,7 @@ export interface Finding {
   /** Fixture id, or `target` for checks on the target alone. */
   readonly fixture: string;
   readonly message: string;
-  /** For findings of the crash, power-loss, disk-full and two-copies checks: where. */
+  /** For findings of the crash, power-loss, disk-full, two-copies and read-only checks: where. */
   readonly point?: { readonly index: number; readonly label: string };
 }
 
@@ -136,7 +136,8 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   const directory = fixturesDirectory(loaded, options.fixturesDir);
   const named = new Set<CheckName>(options.only ? [options.only.check] : options.checks ?? []);
   const enabled = options.only || options.checks ? named : new Set(CHECKS.filter((name) =>
-    (name !== "power-loss" || loaded.config.crash?.powerLoss) && (name !== "disk-full" || loaded.config.crash?.diskFull) && (name !== "two-copies" || loaded.config.crash?.twoCopies) && (name !== "sqlite-versions" || loaded.config.sqlite?.length)));
+    (name !== "power-loss" || loaded.config.crash?.powerLoss) && (name !== "disk-full" || loaded.config.crash?.diskFull) && (name !== "two-copies" || loaded.config.crash?.twoCopies) &&
+    (name !== "read-only" || loaded.config.crash?.readOnly) && (name !== "sqlite-versions" || loaded.config.sqlite?.length)));
   if (enabled.has("sqlite-versions") && !loaded.config.sqlite?.length) throw new Error("The sqlite-versions check needs sqlite in the config: the versions to test, and how to run them");
   let recorder: string | undefined;
   let noRecorder: string | undefined;
@@ -441,6 +442,10 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   if (enabled.has("crash") && (context.recorder || !isCommandRuntime(loaded.config.runtime))) await checkInterruptions(context, "crash", fixture, fixtureRelease, atBase, atGolden);
   if (enabled.has("power-loss") && context.recorder) await checkInterruptions(context, "power-loss", fixture, fixtureRelease, atBase, atGolden);
   if (enabled.has("disk-full") && context.recorder) await checkInterruptions(context, "disk-full", fixture, fixtureRelease, atBase, atGolden);
+  if (enabled.has("read-only")) {
+    if (process.getuid?.() === 0) couldNotRun(context, "read-only", fixture, "vanwinkle runs as root, which may write to read-only files");
+    else await checkInterruptions(context, "read-only", fixture, fixtureRelease, atBase, atGolden);
+  }
   if (enabled.has("two-copies") && context.recorder) await checkTwoCopies(context, context.recorder, fixture, atBase, atGolden);
   if (enabled.has("sqlite-versions")) await checkSqliteVersions(context, fixture, base, atGolden);
   return golden;
@@ -684,6 +689,12 @@ export function limitCrashPoints(points: readonly CrashEvent[], max: number): Cr
   return kept.sort((a, b) => a.index - b.index);
 }
 
+const READ_ONLY = [
+  { what: "database", label: "only the database is read-only" },
+  { what: "directories", label: "only its directory is read-only" },
+  { what: "everything", label: "the database and its directory are read-only" },
+] as const;
+
 interface RecordedUpgrade {
   readonly events: readonly CrashEvent[];
   /**
@@ -699,6 +710,21 @@ interface RecordedUpgrade {
 async function recordUpgrade(context: Context, check: Interruption, start: string, label: string): Promise<RecordedUpgrade | { readonly failed: ChildOutcome }> {
   const { loaded, recorder } = context;
   const { target } = loaded;
+  if (check === "read-only") {
+    return {
+      events: READ_ONLY.map(({ label: name }, index) => ({ index, kind: "fs", label: name, inTransaction: false })),
+      crash: async ({ index }, name) => {
+        const directory = context.scratch.copy(start, name);
+        const restore = makeReadOnly(directory, loaded.database, READ_ONLY[index]!.what);
+        try {
+          return { directory, outcome: await open(context, target, directory) };
+        } finally {
+          restore();
+        }
+      },
+      close: () => {},
+    };
+  }
   const directory = context.scratch.copy(start, label);
   if (recorder && (check !== "crash" || isCommandRuntime(loaded.config.runtime))) {
     const traces = new Scratch(); // never kept, and in the system's temporary directory
@@ -741,7 +767,11 @@ async function recordUpgrade(context: Context, check: Interruption, start: strin
 /** Reports a check that could not see what the upgrade did. Rethrows other errors. */
 function unrecorded(context: Context, check: CheckName, fixture: UpgradeSubject, error: unknown): void {
   if (!(error instanceof Unrecorded)) throw error;
-  const reason = `${error.message}${error.file === undefined ? "" : `, starting with ${fileNames(context, [error.file], fixture.private)}`}; ${UNSEEN}`;
+  couldNotRun(context, check, fixture, `${error.message}${error.file === undefined ? "" : `, starting with ${fileNames(context, [error.file], fixture.private)}`}; ${UNSEEN}`);
+}
+
+/** Not a pass: a failure when the check was asked for by name. */
+function couldNotRun(context: Context, check: CheckName, fixture: UpgradeSubject, reason: string): void {
   if (context.named.has(check)) context.findings.push({ check, severity: "fail", fixture: fixture.id, message: `the ${check} check could not run: ${reason}` });
   else context.untested.push({ check, fixture: fixture.id, reason });
 }
@@ -777,8 +807,10 @@ async function checkInterruptions(
   };
   const why = (outcome: ChildOutcome) => describe(outcome, fixture.private);
 
-  const after = { "crash": "after a crash", "power-loss": "after losing power", "disk-full": "after the disk filled up" }[check];
-  const left = check === "disk-full" ? "interrupted" : "crashed";
+  const after = { "crash": "after a crash", "power-loss": "after losing power", "disk-full": "after the disk filled up", "read-only": "after it was read-only for a while" }[check];
+  const left = check === "disk-full" || check === "read-only" ? "interrupted" : "crashed";
+  /** For checks where the release can notice, and end by itself. */
+  const trouble = check === "read-only" ? "the database was read-only" : "the disk filled up";
   let record: Awaited<ReturnType<typeof recordUpgrade>>;
   try {
     record = await recordUpgrade(context, check, base, "record");
@@ -821,12 +853,12 @@ async function checkInterruptions(
     }
     if (stopped.outcome?.result.status === "ok") {
       // Failing is right. Going on is fine too, but only with a finished upgrade.
-      const now = stateOr(context, crashed, (problem) => add("fail", `the disk filled up, but ${target.id} reported no error; ${problem}`, point));
+      const now = stateOr(context, crashed, (problem) => add("fail", `${trouble}, but ${target.id} reported no error; ${problem}`, point));
       for (const difference of now ? compareStates(golden.state, now, acrossRuns(context)) : []) {
-        add("fail", `the disk filled up, but ${target.id} reported no error, and the upgrade is not complete: ${difference}`, point);
+        add("fail", `${trouble}, but ${target.id} reported no error, and the upgrade is not complete: ${difference}`, point);
       }
     } else if (stopped.outcome?.result.status === "crashed") {
-      add("warn", `when the disk filled up, ${target.id} did not report an error but ended early: ${why(stopped.outcome)}`, point);
+      add("warn", `when ${trouble}, ${target.id} did not report an error but ended early: ${why(stopped.outcome)}`, point);
     }
     const key = hashDirectory(crashed);
     if (seen.has(key)) return;
@@ -849,7 +881,7 @@ async function checkInterruptions(
       if (litter.length) {
         const twice = check !== "power-loss" && await litterAfterSecond(context, check, crashed, point, golden.directory);
         if (twice && twice.length > litter.length) {
-          add("fail", `files pile up: ${litter.length} left behind after one ${check === "crash" ? "crash" : "full disk"} here and recovery, ${twice.length} after two (${shown(twice)}); every interrupted upgrade adds more`, point);
+          add("fail", `files pile up: ${litter.length} left behind after one ${check === "crash" ? "crash" : check === "disk-full" ? "full disk" : "read-only try"} here and recovery, ${twice.length} after two (${shown(twice)}); every interrupted upgrade adds more`, point);
         } else {
           add("warn", `files left behind after recovery: ${shown(litter)}`, point);
         }
