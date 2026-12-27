@@ -14,6 +14,7 @@ import { capturedSubject, fixtureSubject, type UpgradeSubject } from "./subjects
 import { plainValue } from "./plain.ts";
 import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
 import { libraryRejected, prepareEngine, writtenBy, type Engine } from "./sqlite/engines.ts";
+import { chooseMeetings, patienceFor, readMeetings, spread, unrecorded } from "./meetings.ts";
 import { checkStillOpen } from "./still-open.ts";
 import {
   acrossRuns, CHECKS, couldNotRun, describe, differencesBetween, digest, fileChanges, fileNames, LOCKED, open, pointLabel, releaseById, state, stateOr, volatile,
@@ -69,9 +70,6 @@ export interface CheckReport {
   readonly kept?: string | null;
 }
 
-const UNSEEN = process.platform === "darwin"
-  ? "macOS keeps the recorder out of its own programs (/bin/sh, /usr/bin/env, /usr/bin/python3) and anything they start, and out of hardened apps"
-  : "the recorder cannot see into statically linked programs, or writes through a memory mapping";
 const NO_DATABASE = "no upgraded database to test";
 
 export interface CheckOptions {
@@ -101,14 +99,14 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   if (enabled.has("still-open") && isCommandRuntime(loaded.config.runtime) && !loaded.config.runtime.command.use) throw new Error("With commands, the still-open check needs runtime.command.use, which keeps the database open and then writes to it");
   let recorder: string | undefined;
   let noRecorder: string | undefined;
-  const recorded = (["crash", "power-loss", "disk-full", "two-copies"] as const).filter((name) => enabled.has(name) && (commands || name !== "crash"));
+  const recorded = (["crash", "power-loss", "disk-full", "two-copies", "still-open"] as const).filter((name) => enabled.has(name) && (commands || name !== "crash"));
   if (recorded.length) {
     try {
       recorder = await recorderLibrary(cacheDirectory(loaded));
     } catch (error) {
       noRecorder = (error as Error).message;
-      // Left out with a reason when every check runs, but asking for one by name must not pass.
-      const asked = recorded.find((name) => named.has(name));
+      // Left out with a reason when every check runs, but asking for one by name must not pass. still-open goes on with less.
+      const asked = recorded.find((name) => name !== "still-open" && named.has(name));
       if (asked) throw new Error(`The ${asked} check cannot run: ${noRecorder}`);
     }
   }
@@ -119,6 +117,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     enabled,
     engines: [],
     recorder,
+    noRecorder,
     named,
     jobs: options.jobs ?? Math.max(2, availableParallelism() - 1),
     only: options.only,
@@ -160,7 +159,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
       if (golden) upgraded.push({ fixture, golden });
       for (const check of PER_FIXTURE) {
         if (check === "upgrade" || !context.enabled.has(check)) continue;
-        const reason = noRecorder && recorded.some((name) => name === check) ? noRecorder : golden ? undefined : NO_DATABASE;
+        const reason = noRecorder && check !== "still-open" && recorded.some((name) => name === check) ? noRecorder : golden ? undefined : NO_DATABASE;
         if (reason) context.untested.push({ check, fixture: fixture.id, reason });
       }
     }
@@ -552,14 +551,6 @@ export function selectCrashPoints(events: readonly CrashEvent[], sample: number)
   return events.filter((event) => chosen.has(event.index));
 }
 
-/** Evenly spaced picks, first and last included. */
-function spread<T>(items: readonly T[], count: number): T[] {
-  if (count >= items.length) return [...items];
-  if (count <= 0) return [];
-  if (count === 1) return [items[Math.floor((items.length - 1) / 2)]!];
-  return Array.from({ length: count }, (_, i) => items[Math.round((i * (items.length - 1)) / (count - 1))]!);
-}
-
 /** At most `max` points: file operations and closes first, then SQL points spread evenly. */
 export function limitCrashPoints(points: readonly CrashEvent[], max: number): CrashEvent[] {
   if (points.length <= max) return [...points];
@@ -642,12 +633,6 @@ async function recordUpgrade(context: Context, check: Interruption, start: strin
     },
     close: () => {},
   };
-}
-
-/** Reports a check that could not see what the upgrade did. Rethrows other errors. */
-function unrecorded(context: Context, check: CheckName, fixture: UpgradeSubject, error: unknown): void {
-  if (!(error instanceof Unrecorded)) throw error;
-  couldNotRun(context, check, fixture, `${error.message}${error.file === undefined ? "" : `, starting with ${fileNames(context, [error.file], fixture.private)}`}; ${UNSEEN}`);
 }
 
 /** Upgrades a copy of `start` on a disk that fills up at this point, and stays full. */
@@ -798,9 +783,6 @@ async function checkInterruptions(
   if (points.length && !reached) add("fail", check === "disk-full" ? "the disk never filled up where it did when recording, so nothing was tested" : "no crash point was reached, so no crash was tested");
 }
 
-/** How long the first copy waits for the second at least, before both go on. */
-const PATIENCE_MS = 3_000;
-
 /**
  * Two copies of the target that open the same database at once. The first
  * waits at one moment of its upgrade while the second runs, then goes on. So
@@ -831,27 +813,18 @@ async function checkTwoCopies(
       const record = recording(Infinity);
       const directory = context.scratch.copy(original.directory, "record");
       const outcome = await open(context, target, directory, { record });
-      patience = Math.max(PATIENCE_MS, 3 * (performance.now() - started));
+      patience = patienceFor(performance.now() - started);
       if (outcome.result.status !== "ok") {
         if (recorderRejected(record, outcome.stderr)) throw new Unrecorded("a program it runs cannot load the recorder");
         return add("fail", `recording the upgrade failed: ${describe(outcome, fixture.private)}`);
       }
-      const replay = new Replay(context.scratch, loaded.database, record.trace, original.directory, directory);
-      replay.close();
-      events = replay.meetings;
-      if (!events.some(({ label }) => label.startsWith("before reading"))) throw new Unrecorded("vanwinkle did not see it lock a database");
+      events = readMeetings(context, record.trace, original.directory, directory);
     } catch (error) {
       return unrecorded(context, check, fixture, error);
     }
 
-    // Many moments are alike: reads with no write after them, and those where the lock is held.
-    const sample = loaded.config.crash?.sampleInTransaction ?? 3;
-    const alike = (held: boolean) => spread(events.filter(({ inTransaction, label }) => inTransaction && label.startsWith("while holding") === held), sample);
-    const selected = [...events.filter(({ inTransaction }) => !inTransaction), ...alike(true), ...alike(false)].sort((a, b) => a.index - b.index);
-    const max = loaded.config.crash?.maxPoints;
-    const only = context.only?.point;
-    const points = only !== undefined ? selected.filter(({ index }) => index === only) : max !== undefined ? spread(selected, max) : selected;
-    if (only === undefined && points.length < selected.length) add("warn", `coverage reduced by crash.maxPoints: tested ${points.length} of ${selected.length} points`);
+    const { points, reduced } = chooseMeetings(context, events);
+    if (reduced) add("warn", reduced);
 
     let reached = 0;
     await mapLimit(points, context.jobs, async (point) => {

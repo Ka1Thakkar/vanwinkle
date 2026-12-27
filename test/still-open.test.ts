@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import { captureFixtures, check, formatReport } from "../src/index.ts";
-import { cleanUp, HEAD, messages, run, show } from "./subject/tiny.ts";
+import { cleanUp, HEAD, messages, run, show, write } from "./subject/tiny.ts";
 
 const root = mkdtempSync(join(tmpdir(), "vanwinkle-open-"));
 after(() => { cleanUp(); rmSync(root, { recursive: true, force: true }); });
@@ -15,7 +15,7 @@ const SWAP = `if (ver(db) < 2) { db.exec("VACUUM INTO '" + p + ".new'"); db.clos
 const inPlace = (sql: string) => `if (ver(db) < 2) { db.exec("BEGIN IMMEDIATE"); db.exec(${JSON.stringify(sql)}); db.exec("PRAGMA user_version = 2; COMMIT"); }`;
 
 /** Schema 1 with 1000 notes, and as many deleted so that VACUUM moves the rest to other pages; then the given upgrade to 2, with the old release still open. */
-function upgradeWith(upgrade: string, { mode = "wal", use = `(handle) => handle.use()`, open = "", config = "", kind = false } = {}) {
+async function upgradeAndKeep(upgrade: string, { mode = "wal", use = `(handle) => handle.use()`, open = "", config = "", kind = false } = {}) {
   const module = `${HEAD}
 export function open(p, v) {
   let db = new DatabaseSync(p); db.exec("PRAGMA busy_timeout = 100; PRAGMA journal_mode = ${mode}"); guard(db, v);
@@ -27,8 +27,11 @@ export function open(p, v) {
     seed: () => db.exec(v === 2 && ${kind} ? "INSERT INTO notes (body, kind) VALUES ('a', 'x')" : "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO notes (body) SELECT 'note number ' || i FROM n; DELETE FROM notes WHERE id % 2"),
   };
 }`;
-  return run(module, { checks: ["still-open"], extra: `runtime: { ...base.runtime, ${use ? `use: ${use}` : ""} }, ${config}` });
+  const configPath = write(module, `runtime: { ...base.runtime, ${use ? `use: ${use}` : ""} }, ${config}`);
+  await captureFixtures({ configPath });
+  return { configPath, report: await check({ configPath, checks: ["still-open"] }) };
 }
+const upgradeWith = async (...options: Parameters<typeof upgradeAndKeep>) => (await upgradeAndKeep(...options)).report;
 
 describe("an old release that is still open", () => {
   for (const mode of ["wal", "delete"]) {
@@ -36,6 +39,7 @@ describe("an old release that is still open", () => {
       const report = await upgradeWith(inPlace(ADD), { mode });
       assert.deepEqual(report.findings, [], show(report));
       assert.deepEqual([report.untested, report.notes], [[], []]);
+      assert.ok(report.stats.crashPoints >= 6, JSON.stringify(report.stats));
     });
 
     it(`passes when the write fails and nothing is lost, with journal_mode ${mode}`, async () => {
@@ -47,9 +51,30 @@ describe("an old release that is still open", () => {
   it("catches a write that is lost because the upgrade renames another file into place", async () => {
     const report = await upgradeWith(SWAP);
     assert.ok(messages(report).includes("r1 reported that its write worked, but the database is not as if it had written before the upgrade: notes: 1001 rows → 1000"), show(report));
-    // Without a WAL, SQLite notices the other file and the write fails.
-    const noticed = await upgradeWith(SWAP, { mode: "delete" });
-    assert.deepEqual(noticed.findings, [], show(noticed));
+  });
+
+  it("catches a write between the copy and the rename, and explain finds it again", async () => {
+    const { report, configPath } = await upgradeAndKeep(SWAP, { mode: "delete" });
+    const lost = report.findings.filter(({ message }) => message.endsWith("notes: 1001 rows → 1000"));
+    assert.ok(lost.length, show(report));
+    // Afterwards SQLite notices the other file, as there is no WAL, and the write fails.
+    assert.ok(lost.every(({ point }) => point), show(report));
+    assert.ok(lost.some(({ point }) => point!.label.includes("tiny.sqlite.new")), show(report));
+    const again = await check({ configPath, only: { check: "still-open", fixture: "schema-1", point: lost[0]!.point!.index } });
+    assert.ok(again.findings.some(({ id }) => id === lost[0]!.id), show(again));
+  });
+
+  it("still tests a write after the upgrade without a C compiler, and says what it left out", async () => {
+    const { CC } = process.env;
+    process.env.CC = "no-such-compiler";
+    try {
+      const report = await upgradeWith(inPlace("CREATE TABLE items AS SELECT * FROM notes;"), { config: `cacheDir: ${JSON.stringify(join(root, "empty-cache"))},` });
+      assert.match(messages(report).join("\n"), /items: 1001 rows → 1000$/);
+      assert.match(formatReport(report), /note: still-open: writes during the upgrade were not tested, only after it: recording what a release writes needs a C compiler/);
+    } finally {
+      if (CC === undefined) delete process.env.CC;
+      else process.env.CC = CC;
+    }
   });
 
   it("catches rows that only reached the tables the new release no longer reads", async () => {
