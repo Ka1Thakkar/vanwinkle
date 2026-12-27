@@ -231,6 +231,11 @@ export interface Config {
      * that upgrade the same database at once. Off by default.
      */
     readonly twoCopies?: boolean;
+    /**
+     * Run the `read-only` check with the others: an upgrade that may not
+     * write to the database, its directory or both. Off by default.
+     */
+    readonly readOnly?: boolean;
   };
 }
 

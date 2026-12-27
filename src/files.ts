@@ -82,6 +82,27 @@ function copyTree(source: string, destination: string, root = { source, destinat
   }
 }
 
+/**
+ * Takes away write permission from the database and its journals, from every
+ * directory, or from everything. Returns a function that gives it back.
+ */
+export function makeReadOnly(directory: string, database: string, what: "database" | "directories" | "everything"): () => void {
+  const all = [{ name: "", path: directory, kind: "directory", mode: lstatSync(directory).mode & 0o777 } satisfies Entry, ...entries(directory)];
+  const chosen = all.filter(({ name, kind }) => (kind === "directory" ? what !== "database"
+    : kind === "file" && (what === "everything" || (what === "database" && name.replace(JOURNALS, "") === database))));
+  for (const { path, mode } of chosen.toReversed()) chmodSync(path, mode & ~0o222);
+  return () => {
+    // The app may have deleted or replaced some of them.
+    for (const { path, mode } of chosen) if (existsSync(path)) chmodSync(path, mode);
+    // SQLite gives a new journal the mode of its database, so those are read-only too.
+    const { mode } = all.find(({ name }) => name === database) ?? {};
+    for (const suffix of mode === undefined ? [] : ["-wal", "-shm", "-journal"]) {
+      const path = join(directory, database + suffix);
+      if (existsSync(path)) chmodSync(path, mode!);
+    }
+  };
+}
+
 interface Entry {
   /** Relative to the directory, with `/` separators; directories end in `/`. */
   readonly name: string;
