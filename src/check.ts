@@ -4,13 +4,14 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as setTimer } from "node:timers/promises";
 import { cacheDirectory, isCommandRuntime, loadConfig, type LoadedConfig, type Release } from "./config.ts";
 import type { CrashEvent } from "./crash/instrument.ts";
 import { stableLabel } from "./crash/instrument.ts";
 import { appFiles, compareSidecars, extraFiles, hashDirectory, Scratch, sha256File, stateOf, UnreadableDatabase, type SidecarOptions } from "./files.ts";
 import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures } from "./fixtures.ts";
 import { PowerLoss } from "./crash/power.ts";
-import { firstRefused, recorderLibrary, recorderRejected, Replay, Unrecorded } from "./crash/writes.ts";
+import { firstRefused, Gate, recorderLibrary, recorderRejected, Replay, Unrecorded, type Recording } from "./crash/writes.ts";
 import { capturedSubject, fixtureSubject, type UpgradeSubject } from "./subjects.ts";
 import { plainValue } from "./plain.ts";
 import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
@@ -19,13 +20,15 @@ import { GENERATED_UUID } from "./runtime/determinism.ts";
 import { libraryRejected, prepareEngine, writtenBy, type Engine } from "./sqlite/engines.ts";
 import { compareStates, healthProblems, missingFunction, registerStandIns, type CompareOptions, type DatabaseState } from "./sqlite/inspect.ts";
 
-export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash", "power-loss", "disk-full", "sqlite-versions"] as const;
+export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash", "power-loss", "disk-full", "two-copies", "sqlite-versions"] as const;
 export type CheckName = (typeof CHECKS)[number];
 /** Checks that run once per fixture; the others report on the target or on releases. */
-export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash", "power-loss", "disk-full", "sqlite-versions"];
+export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash", "power-loss", "disk-full", "two-copies", "sqlite-versions"];
 /** Checks on states an interrupted upgrade leaves, whose findings name the point. */
 type Interruption = "crash" | "power-loss" | "disk-full";
 const interrupts = (check: CheckName): check is Interruption => check === "crash" || check === "power-loss" || check === "disk-full";
+/** Checks whose findings name a point of the upgrade. */
+const hasPoints = (check: CheckName) => interrupts(check) || check === "two-copies";
 
 export interface Finding {
   readonly check: CheckName | "fixtures";
@@ -33,7 +36,7 @@ export interface Finding {
   /** Fixture id, or `target` for checks on the target alone. */
   readonly fixture: string;
   readonly message: string;
-  /** For findings of the crash, power-loss and disk-full checks: where. */
+  /** For findings of the crash, power-loss, disk-full and two-copies checks: where. */
   readonly point?: { readonly index: number; readonly label: string };
 }
 
@@ -61,7 +64,7 @@ export function parseFindingId(id: string): FindingTarget {
     throw new Error(`${id} is not a finding id from a check (expected check/fixture or crash/fixture/point)`);
   }
   const last = parts.at(-1)!;
-  const point = interrupts(check) && parts.length > 2 && /^\d+$/.test(last) ? Number(last) : undefined;
+  const point = hasPoints(check) && parts.length > 2 && /^\d+$/.test(last) ? Number(last) : undefined;
   const fixture = parts.slice(1, point === undefined ? undefined : -1).join("/");
   if (!fixture) throw new Error(`${id} names no fixture`);
   return { check, fixture, point };
@@ -118,7 +121,7 @@ interface Context {
   readonly untested: Untested[];
   /** Other versions of SQLite, for the sqlite-versions check. */
   engines: readonly Engine[];
-  /** Records what releases write, for the power-loss and disk-full checks, and with commands for the crash check. Undefined when neither needs it. */
+  /** Records what releases write, for the power-loss, disk-full and two-copies checks, and with commands for the crash check. Undefined when neither needs it. */
   readonly recorder?: string;
   /** Asked for by name, so not being able to run one is a failure. */
   readonly named: ReadonlySet<CheckName>;
@@ -133,11 +136,11 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   const directory = fixturesDirectory(loaded, options.fixturesDir);
   const named = new Set<CheckName>(options.only ? [options.only.check] : options.checks ?? []);
   const enabled = options.only || options.checks ? named : new Set(CHECKS.filter((name) =>
-    (name !== "power-loss" || loaded.config.crash?.powerLoss) && (name !== "disk-full" || loaded.config.crash?.diskFull) && (name !== "sqlite-versions" || loaded.config.sqlite?.length)));
+    (name !== "power-loss" || loaded.config.crash?.powerLoss) && (name !== "disk-full" || loaded.config.crash?.diskFull) && (name !== "two-copies" || loaded.config.crash?.twoCopies) && (name !== "sqlite-versions" || loaded.config.sqlite?.length)));
   if (enabled.has("sqlite-versions") && !loaded.config.sqlite?.length) throw new Error("The sqlite-versions check needs sqlite in the config: the versions to test, and how to run them");
   let recorder: string | undefined;
   let noRecorder: string | undefined;
-  const recorded = (["crash", "power-loss", "disk-full"] as const).filter((name) => enabled.has(name) && (commands || name !== "crash"));
+  const recorded = (["crash", "power-loss", "disk-full", "two-copies"] as const).filter((name) => enabled.has(name) && (commands || name !== "crash"));
   if (recorded.length) {
     try {
       recorder = await recorderLibrary(cacheDirectory(loaded));
@@ -438,6 +441,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   if (enabled.has("crash") && (context.recorder || !isCommandRuntime(loaded.config.runtime))) await checkInterruptions(context, "crash", fixture, fixtureRelease, atBase, atGolden);
   if (enabled.has("power-loss") && context.recorder) await checkInterruptions(context, "power-loss", fixture, fixtureRelease, atBase, atGolden);
   if (enabled.has("disk-full") && context.recorder) await checkInterruptions(context, "disk-full", fixture, fixtureRelease, atBase, atGolden);
+  if (enabled.has("two-copies") && context.recorder) await checkTwoCopies(context, context.recorder, fixture, atBase, atGolden);
   if (enabled.has("sqlite-versions")) await checkSqliteVersions(context, fixture, base, atGolden);
   return golden;
 }
@@ -734,6 +738,14 @@ async function recordUpgrade(context: Context, check: Interruption, start: strin
   };
 }
 
+/** Reports a check that could not see what the upgrade did. Rethrows other errors. */
+function unrecorded(context: Context, check: CheckName, fixture: UpgradeSubject, error: unknown): void {
+  if (!(error instanceof Unrecorded)) throw error;
+  const reason = `${error.message}${error.file === undefined ? "" : `, starting with ${fileNames(context, [error.file], fixture.private)}`}; ${UNSEEN}`;
+  if (context.named.has(check)) context.findings.push({ check, severity: "fail", fixture: fixture.id, message: `the ${check} check could not run: ${reason}` });
+  else context.untested.push({ check, fixture: fixture.id, reason });
+}
+
 /** Upgrades a copy of `start` on a disk that fills up at this point, and stays full. */
 async function fillDisk(context: Context, library: string, start: string, point: CrashEvent, label: string): Promise<Awaited<ReturnType<RecordedUpgrade["crash"]>>> {
   const directory = context.scratch.copy(start, label);
@@ -771,11 +783,7 @@ async function checkInterruptions(
   try {
     record = await recordUpgrade(context, check, base, "record");
   } catch (error) {
-    if (!(error instanceof Unrecorded)) throw error;
-    const reason = `${error.message}${error.file === undefined ? "" : `, starting with ${fileNames(context, [error.file], fixture.private)}`}; ${UNSEEN}`;
-    if (context.named.has(check)) add("fail", `the ${check} check could not run: ${reason}`);
-    else context.untested.push({ check, fixture: fixture.id, reason });
-    return;
+    return unrecorded(context, check, fixture, error);
   }
   if ("failed" in record) return add("fail", `recording the upgrade failed: ${why(record.failed)}`);
   const { events, crash } = record;
@@ -878,6 +886,134 @@ async function checkInterruptions(
     }
   }).finally(record.close);
   if (points.length && !reached) add("fail", check === "disk-full" ? "the disk never filled up where it did when recording, so nothing was tested" : "no crash point was reached, so no crash was tested");
+}
+
+/** How long the first copy waits for the second at least, before both go on. */
+const PATIENCE_MS = 3_000;
+/** What SQLite says when another process has the lock. */
+const LOCKED = /\b(locked|busy)\b/i;
+
+/**
+ * Two copies of the target that open the same database at once. The first
+ * waits at one moment of its upgrade while the second runs, then goes on. So
+ * at some points the second finds the database locked, and at others it
+ * upgrades it under the first. Either may give up because it is locked, but
+ * a copy that reports no error must leave a finished upgrade.
+ */
+async function checkTwoCopies(
+  context: Context,
+  library: string,
+  fixture: UpgradeSubject,
+  original: { readonly directory: string; readonly state: DatabaseState },
+  golden: { readonly directory: string; readonly state: DatabaseState },
+): Promise<void> {
+  const check = "two-copies";
+  const { loaded } = context;
+  const { target } = loaded;
+  const add = (severity: Finding["severity"], message: string, point?: CrashEvent): void => {
+    context.findings.push({ check, severity, fixture: fixture.id, message, ...(point ? { point: { index: point.index, label: pointLabel(context, point, fixture.private) } } : {}) });
+  };
+  const traces = new Scratch();
+  try {
+    const recording = (gate: number) => ({ library, trace: join(traces.directory("trace"), "trace"), gate });
+    let events: readonly CrashEvent[];
+    const started = performance.now();
+    let patience: number;
+    try {
+      const record = recording(Infinity);
+      const directory = context.scratch.copy(original.directory, "record");
+      const outcome = await open(context, target, directory, { record });
+      patience = Math.max(PATIENCE_MS, 3 * (performance.now() - started));
+      if (outcome.result.status !== "ok") {
+        if (recorderRejected(record, outcome.stderr)) throw new Unrecorded("a program it runs cannot load the recorder");
+        return add("fail", `recording the upgrade failed: ${describe(outcome, fixture.private)}`);
+      }
+      const replay = new Replay(context.scratch, loaded.database, record.trace, original.directory, directory);
+      replay.close();
+      events = replay.meetings;
+      if (!events.some(({ label }) => label.startsWith("before reading"))) throw new Unrecorded("vanwinkle did not see it lock a database");
+    } catch (error) {
+      return unrecorded(context, check, fixture, error);
+    }
+
+    // Many moments are alike: reads with no write after them, and those where the lock is held.
+    const sample = loaded.config.crash?.sampleInTransaction ?? 3;
+    const alike = (held: boolean) => spread(events.filter(({ inTransaction, label }) => inTransaction && label.startsWith("while holding") === held), sample);
+    const selected = [...events.filter(({ inTransaction }) => !inTransaction), ...alike(true), ...alike(false)].sort((a, b) => a.index - b.index);
+    const max = loaded.config.crash?.maxPoints;
+    const only = context.only?.point;
+    const points = only !== undefined ? selected.filter(({ index }) => index === only) : max !== undefined ? spread(selected, max) : selected;
+    if (only === undefined && points.length < selected.length) add("warn", `coverage reduced by crash.maxPoints: tested ${points.length} of ${selected.length} points`);
+
+    let reached = 0;
+    await mapLimit(points, context.jobs, async (point) => {
+      const directory = context.scratch.copy(original.directory, `${check}-${point.index}`);
+      const { first, second, early } = await meetAt(context, recording(point.index), directory, patience);
+      if (!second) return add("warn", `this point was not reached, so it was not tested; the upgrade may not be deterministic (${describe(first, fixture.private)})`, point);
+      reached++;
+      context.stats.crashPoints++;
+      const differences = (at: string, copy: string) => {
+        const now = stateOr(context, at, (problem) => add("fail", `${copy}, but ${problem}`, point));
+        return now ? compareStates(golden.state, now, acrossRuns(context)) : [];
+      };
+      const copies = [["the first copy", first], ["the second copy", second]] as const;
+      for (const [copy, outcome] of copies) {
+        const { result } = outcome;
+        if (result.status === "ok" || result.status === "refused" || LOCKED.test("message" in result ? result.message : "")) continue;
+        const stuck = "message" in result && result.message.startsWith("still running after");
+        add(stuck ? "fail" : "warn", `when two copies upgrade at once, ${copy} fails, and not because the database is locked: ${describe(outcome, fixture.private)}`, point);
+      }
+      if (early) {
+        for (const difference of differences(early, "the second copy reported no error")) {
+          add("fail", `the second copy reported no error while the first was not done, and the upgrade is not complete: ${difference}`, point);
+        }
+      }
+      const fine = copies.filter(([, outcome]) => outcome.result.status === "ok").map(([copy]) => copy);
+      const wrong = fine.length ? differences(directory, "two copies upgraded at once") : [];
+      for (const difference of wrong) add("fail", `two copies upgraded at once, ${fine.length === 2 ? "neither" : fine[0]} reported ${fine.length === 2 ? "an" : "no"} error, and the database differs from a normal upgrade: ${difference}`, point);
+
+      const again = await open(context, target, directory);
+      if (again.result.status !== "ok") return add("fail", `after two copies upgraded at once, ${target.id} cannot open the database: ${describe(again, fixture.private)}`, point);
+      const now = stateOr(context, directory, (problem) => add("fail", `after two copies upgraded at once and reopen, ${problem}`, point));
+      const { added, missing } = fileChanges(context, golden.directory, directory);
+      for (const difference of now && !wrong.length ? differencesBetween(context, golden, { directory, state: now }, acrossRuns(context)) : []) {
+        add("fail", `after two copies upgraded at once and reopen, the database differs from a normal upgrade: ${difference}`, point);
+      }
+      if (missing.length) add("warn", `files a normal upgrade leaves are missing after two at once: ${fileNames(context, missing, fixture.private)}`, point);
+      if (added.length) add("warn", `files left behind after two copies upgraded at once: ${fileNames(context, added, fixture.private)}`, point);
+    });
+    if (points.length && !reached) add("fail", "no point was reached again after recording, so nothing was tested");
+  } finally {
+    traces.dispose();
+  }
+}
+
+/**
+ * Runs the target twice in `directory`. The first stops at `record.gate` until
+ * the second is done, or for `patience` if that one waits for a lock. Without
+ * `second`, the first never got there. `early` is a copy of the files from
+ * when the second succeeded and the first still waited.
+ */
+async function meetAt(context: Context, record: Recording, directory: string, patience: number): Promise<{ readonly first: ChildOutcome; readonly second?: ChildOutcome; readonly early?: string }> {
+  const { target } = context.loaded;
+  const gate = new Gate(record.trace);
+  let ended = false;
+  const first = open(context, target, directory, { record, extraMs: patience }).finally(() => { ended = true; });
+  first.catch(() => {}); // awaited below, after the second
+  while (!ended && !gate.reached()) await setTimer(5);
+  if (!gate.reached()) return { first: await first };
+  const second = open(context, target, directory, { extraMs: patience });
+  let early: string | undefined;
+  try {
+    const waiting = new AbortController();
+    const done = await Promise.race([second, setTimer(patience, undefined, { signal: waiting.signal }).catch(() => undefined)]);
+    waiting.abort();
+    if (done?.result.status === "ok" && !ended) early = context.scratch.copy(directory, "early");
+  } finally {
+    gate.resume();
+    await Promise.allSettled([first, second]);
+  }
+  return { first: await first, second: await second, early };
 }
 
 /**

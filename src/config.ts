@@ -226,6 +226,11 @@ export interface Config {
      * fills up during the upgrade. Off by default.
      */
     readonly diskFull?: boolean;
+    /**
+     * Run the `two-copies` check with the others: two copies of the target
+     * that upgrade the same database at once. Off by default.
+     */
+    readonly twoCopies?: boolean;
   };
 }
 

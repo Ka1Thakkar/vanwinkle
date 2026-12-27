@@ -20,6 +20,8 @@ export interface Recording {
   readonly trace: string;
   /** Also record the writes that need more room on the disk, and let only this many succeed. */
   readonly room?: number;
+  /** Also record the moments where another process can come in between, and wait at this one. See `Gate`. */
+  readonly gate?: number;
 }
 
 const SOURCE = join(import.meta.dirname, "../../native/recorder.c");
@@ -48,17 +50,40 @@ export function recordingEnvironment(recording: Recording, workDir: string, env:
     if (UNLOADABLE.test(library)) throw new Unrecorded(`the recorder cannot be loaded from a path with a space or a colon, and both the cache and ${tmpdir()} have one`);
     copyFileSync(recording.library, library);
   }
+  const place = (value: number) => (Number.isFinite(value) ? BigInt(value) : 2n ** 64n - 1n);
   const room = `${recording.trace}.room`;
-  if (recording.room !== undefined) {
-    writeFileSync(room, new BigUint64Array([Number.isFinite(recording.room) ? BigInt(recording.room) : 2n ** 64n - 1n, 0n]));
-  }
+  if (recording.room !== undefined) writeFileSync(room, new BigUint64Array([place(recording.room), 0n]));
+  const gate = gatePath(recording.trace);
+  if (recording.gate !== undefined) writeFileSync(gate, new BigUint64Array([place(recording.gate), 0n, 0n, 0n]));
   return {
     ...env,
     ...(recording.room === undefined ? {} : { VANWINKLE_RECORD_ROOM: realpathSync(room) }),
+    ...(recording.gate === undefined ? {} : { VANWINKLE_RECORD_GATE: realpathSync(gate) }),
     [preload]: [library, ...(env[preload] ? [env[preload]] : [])].join(":"),
     VANWINKLE_RECORD_ROOT: realpathSync(workDir),
     VANWINKLE_RECORD_TRACE: realpathSync(recording.trace),
   };
+}
+
+const gatePath = (trace: string) => `${trace}.gate`;
+
+/** The other side of `Recording.gate`: knows when the run waits there, and lets it go on. */
+export class Gate {
+  readonly #path: string;
+
+  constructor(trace: string) {
+    this.#path = gatePath(trace);
+  }
+
+  reached(): boolean {
+    return existsSync(this.#path) && readFileSync(this.#path).readBigUInt64LE(16) !== 0n;
+  }
+
+  resume(): void {
+    if (!existsSync(this.#path)) return;
+    const fd = openSync(this.#path, "r+");
+    try { writeSync(fd, new BigUint64Array([1n]), 0, 8, 24); } finally { closeSync(fd); }
+  }
 }
 
 /** One recorded change. Paths start with a slash, below the work directory. */
@@ -68,7 +93,8 @@ export interface Change {
    * R renamed, E two names exchanged, L hard link, S symbolic link,
    * U removed, D directory made, F file or directory synced, A all synced,
    * N about to write past the end of a file (`mode` counts these, and
-   * `second` is how many bytes).
+   * `second` is how many bytes), G where another process can come in between
+   * (`mode` counts these, and `second` is the lock or the change).
    */
   readonly op: string;
   readonly mode: number;
@@ -137,6 +163,8 @@ export class Replay {
   readonly #changes: readonly Change[];
   /** The writes that needed more room on the disk, if they were recorded: where it can fill up. */
   readonly growth: readonly CrashEvent[];
+  /** Where another process can come in between, if that was recorded. With `inTransaction`, one of many alike. */
+  readonly meetings: readonly CrashEvent[];
   /** For each event, how many changes come before the crash. */
   readonly #ends: readonly number[] = [];
   readonly #fd: number;
@@ -160,7 +188,7 @@ export class Replay {
         return directory;
       };
       const trace = readTrace(this.#fd);
-      const recording = trace.filter((change) => change.op !== "N" && !change.path.endsWith("-shm"));
+      const recording = trace.filter((change) => change.op !== "N" && change.op !== "G" && !change.path.endsWith("-shm"));
       const syncs = (change: Change) => change.op === "F" || change.op === "A";
       this.#changes = recording.filter((change) => !syncs(change));
       const whole = begin();
@@ -178,6 +206,7 @@ export class Replay {
       this.changes = recording.filter((change) => syncs(change) || effective.has(change));
       this.events = this.#describe();
       this.growth = this.#describeGrowth(trace);
+      this.meetings = describeMeetings(trace, effective);
       this.#root = begin();
     } catch (error) {
       this.close();
@@ -233,7 +262,7 @@ export class Replay {
       if (change.op === "N") {
         events.push(growthEvent(change, running === change.path));
         running = change.path;
-      } else if (change.op !== "W" || change.path !== running || commits.has(change)) running = undefined;
+      } else if (change.op !== "G" && (change.op !== "W" || change.path !== running || commits.has(change))) running = undefined;
     }
     return events.sort((a, b) => a.index - b.index);
   }
@@ -346,6 +375,32 @@ export class Replay {
     const data = Buffer.alloc(change.length);
     return readFully(this.#fd, data, change.at) && data.equals(readFileSync(path));
   }
+}
+
+/** SQLite's own files, whose names no other process sees change without a lock. */
+const JOURNAL = /-(wal|shm|journal)$/;
+
+function describeMeetings(trace: readonly Change[], effective: ReadonlySet<Change>): CrashEvent[] {
+  const found: { readonly event: CrashEvent; readonly lock?: string }[] = [];
+  const latest = new Map<string, Change>();
+  for (const change of trace) {
+    if (change.op !== "G") {
+      latest.set(`${change.op} ${change.path}`, change);
+      continue;
+    }
+    const event = (label: string, files: readonly string[]): CrashEvent => ({ index: change.mode, kind: "write", label: stableLabel(label), inTransaction: false, files: files.map(stableLabel) });
+    const made = latest.get(`${change.second} ${change.path}`);
+    if (change.second.length === 1) {
+      if (!made || !effective.has(made) || JOURNAL.test(made.path)) continue;
+      found.push({ event: event(`after ${describeChange(made)}`, made.op === "S" || !made.second ? [made.path] : [made.path, made.second]) });
+      continue;
+    }
+    const path = change.path.replace(/-shm$/, "");
+    const doing = { read: "before reading", write: "before locking", hold: "while holding the write lock on" }[change.second];
+    if (doing) found.push({ event: event(`${doing} ${path}${change.second === "write" ? " for writing" : ""}`, [path]), lock: change.second });
+  }
+  found.sort((a, b) => a.event.index - b.event.index);
+  return found.map(({ event, lock }, at) => ({ ...event, inTransaction: lock === "hold" || (lock === "read" && found[at + 1]?.lock !== "write") }));
 }
 
 function growthEvent(change: Change, inTransaction: boolean): CrashEvent {
