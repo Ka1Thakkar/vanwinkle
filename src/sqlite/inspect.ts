@@ -8,6 +8,7 @@ export interface DatabaseState {
   readonly version: number;
   /** Normalised `sqlite_schema` rows, keyed by `type name`. */
   readonly objects: Readonly<Record<string, ObjectInfo>>;
+  /** Without virtual tables, and without the storage of full-text indexes (see `indexStorage`). */
   readonly tables: Readonly<Record<string, TableInfo>>;
   readonly integrity: string;
   readonly foreignKeyViolations: number;
@@ -121,6 +122,7 @@ function readOpen(db: DatabaseSync, functions: readonly string[], version?: stri
   ).all() as { type: string; name: string; tbl: string; sql: string | null }[];
   const objects: Record<string, ObjectInfo> = {};
   const tables: Record<string, TableInfo> = {};
+  const storage = indexStorage(rows);
   for (const row of rows) {
     objects[`${row.type} ${row.name}`] = {
       type: row.type,
@@ -129,7 +131,7 @@ function readOpen(db: DatabaseSync, functions: readonly string[], version?: stri
       sql: normalizeSql(row.sql),
       structure: structureOf(db, row.type, row.name, row.sql),
     };
-    if (row.type === "table" && !/^CREATE VIRTUAL/i.test(row.sql ?? "")) tables[row.name] = readTable(db, row.name);
+    if (row.type === "table" && !/^CREATE VIRTUAL/i.test(row.sql ?? "") && !storage.has(row.name)) tables[row.name] = readTable(db, row.name);
   }
   // quick_check skips comparing index content with the table, which a stand-in function would fail.
   const pragma = functions.length ? "quick_check" : "integrity_check";
@@ -142,6 +144,22 @@ function readOpen(db: DatabaseSync, functions: readonly string[], version?: stri
     for (const { name, seq } of statement.all() as { name: string; seq: bigint | null }[]) sequences[name] = BigInt(seq ?? 0);
   }
   return { pragmas, version: schemaVersionOf(db, version), objects, tables, integrity, foreignKeyViolations, sequences, unchecked };
+}
+
+/**
+ * The tables where full-text indexes keep their terms. How many rows those
+ * take depends on when the index was last merged or rebuilt, not on what is in
+ * it. The indexed text, and one row per document, are in other tables, which
+ * are compared. An index with `content=''` has no other copy, so it is too.
+ */
+function indexStorage(rows: readonly { type: string; name: string; sql: string | null }[]): Set<string> {
+  const names = new Set<string>();
+  for (const { type, name, sql } of rows) {
+    const module = type === "table" ? /^CREATE\s+VIRTUAL\s+TABLE\b.*?\bUSING\s+["'`[]?(fts[345])\b/is.exec(sql ?? "")?.[1]?.toLowerCase() : undefined;
+    if (!module || /\bcontent\s*=\s*(''|"")/i.test(sql!)) continue;
+    for (const part of module === "fts5" ? ["data", "idx"] : ["segments", "segdir", "stat"]) names.add(`${name}_${part}`);
+  }
+  return names;
 }
 
 /** A database's schema version: `user_version`, or what a `MigrationFormat.version` query returns. */

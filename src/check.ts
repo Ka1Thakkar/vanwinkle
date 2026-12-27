@@ -571,9 +571,12 @@ async function checkFreshEquivalence(context: Context, migrated: readonly { fixt
   if (outcome.result.status !== "ok") return void fail("target", `${loaded.target.id} could not create a new database: ${describe(outcome)}`);
   if (!existsSync(join(fresh, loaded.database))) return void fail("target", `${loaded.target.id} did not create ${loaded.database}`);
   const schema = loaded.config.schema?.compare ?? "exact";
+  const leftovers = loaded.config.schema?.leftovers ?? {};
   const freshState = state(context, fresh);
   for (const { fixture, golden } of migrated) {
-    for (const difference of compareStates(freshState, state(context, golden), { schema, data: false, ignore: loaded.config.migrations ? [loaded.config.migrations.table] : [] })) {
+    const upgraded = state(context, golden);
+    const objects = Object.fromEntries(Object.entries(upgraded.objects).filter(([key, { table }]) => freshState.objects[key] || !(table in leftovers)));
+    for (const difference of compareStates(freshState, { ...upgraded, objects }, { schema, data: false, ignore: loaded.config.migrations ? [loaded.config.migrations.table] : [] })) {
       fail(fixture.id, `the upgraded database differs from a fresh install: ${difference}`);
     }
   }
@@ -904,8 +907,9 @@ async function checkInterruptions(
     } else if (retreat.result.status === "ok") {
       const now = stateOr(context, retreated, (problem) => add("fail", `after ${fixtureRelease.id} opened the ${left} database, ${problem}`, point));
       if (baselineState && now) {
-        // A release declared to open newer databases may find the finished upgrade: then only its own data has to be there.
-        const newer = fixtureRelease.opensNewer && now.version > fixtureRelease.schemaVersion;
+        // The upgrade got to a newer schema before it stopped. That schema is not this release's, but its own data has to be there.
+        const newer = now.version > fixtureRelease.schemaVersion;
+        if (newer && !fixtureRelease.opensNewer) add("fail", `${fixtureRelease.id} opened the ${left} database without refusing, though its schema is already newer`, point);
         const options = newer
           ? { ...acrossRuns(context), schema: false as const, ignore: [...Object.keys(loaded.expect.changes), ...fixture.changes], mayAppear: true }
           : { ...acrossRuns(context), ignore: loaded.config.migrations ? [loaded.config.migrations.table] : [] };

@@ -54,6 +54,22 @@ describe("inspect", () => {
     ] as const) assert.ok(differs(from, to), `${from} → ${to}`);
   });
 
+  it("compares what a full-text index holds, not how it is stored", () => {
+    for (const module of ["fts4", "fts5"]) {
+      const external = module === "fts5" ? "content='notes', content_rowid='id'" : "content='notes'";
+      const state = (using: string, more = "") => readState(database(`CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+        CREATE VIRTUAL TABLE "my index" USING ${module}(body, ${using});
+        INSERT INTO notes VALUES (1, 'a'), (2, 'b'), (3, 'c');
+        INSERT INTO "my index" (rowid, body) VALUES (1, 'a'); INSERT INTO "my index" (rowid, body) VALUES (2, 'b'); INSERT INTO "my index" (rowid, body) VALUES (3, 'c'); ${more}`));
+      const rebuild = `INSERT INTO "my index" ("my index") VALUES ('rebuild');`;
+      assert.deepEqual(compareStates(state(external), state(external, rebuild)), [], module);
+      const emptied = module === "fts5" ? `INSERT INTO "my index" ("my index") VALUES ('delete-all');` : `DELETE FROM notes; ${rebuild} INSERT INTO notes VALUES (1, 'a'), (2, 'b'), (3, 'c');`;
+      assert.ok(compareStates(state(external), state(external, emptied)).some((d) => /my index_docsize: 3 rows → 0/.test(d)), module);
+      // Without a copy of the text, the index is the data.
+      assert.ok("my index_segdir" in state("content=''").tables || "my index_data" in state("content=''").tables, module);
+    }
+  });
+
   it("reads tables whose names only look like SQLite's own", () => {
     const state = readState(database("CREATE TABLE sqliteNotes (x); INSERT INTO sqliteNotes VALUES (1);"));
     assert.equal(state.tables.sqliteNotes?.rows, 1);

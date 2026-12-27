@@ -170,6 +170,11 @@ export interface Config {
   readonly schema?: {
     /** `exact` compares normalised CREATE statements; `structural` compares columns, indexes, keys, uniqueness and CHECKs. */
     readonly compare?: "exact" | "structural";
+    /**
+     * Tables a fresh install does not have, but an upgrade leaves on purpose,
+     * such as an old table kept because it holds data. Mapped to a reason.
+     */
+    readonly leftovers?: Readonly<Record<string, string>>;
   };
   readonly expect?: {
     /** `table.column` or `table.*` values that legitimately differ between runs (timestamps, ids). */

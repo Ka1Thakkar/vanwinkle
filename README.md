@@ -374,6 +374,16 @@ inside, use the command runtime.
 For other tools that keep a migrations table, write a `MigrationFormat`:
 a query for the schema version, the table's name, and how to read the folder.
 
+### Differences you intend
+
+An upgrade may drop a table, rewrite a column, or keep an old table that a
+fresh install never has. Say so, with the reason, and only that is allowed:
+
+```ts
+expect: { changes: { drafts: "moved into notes in 2.0" } },          // a table, table.column or sidecar
+schema: { leftovers: { old_notes: "kept in 2.0 if it has rows" } },  // for fresh-equivalence
+```
+
 ### Apps killed with data in the WAL
 
 Phones kill apps without warning, so many users' databases have committed
