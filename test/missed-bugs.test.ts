@@ -15,6 +15,28 @@ const cli = join(import.meta.dirname, "../src/cli.ts");
 const fails = (report: CheckReport, pattern: RegExp) => assert.ok(messages(report).some((m) => pattern.test(m)), `${pattern}\n${show(report)}`);
 const clean = (report: CheckReport) => assert.deepEqual(messages(report), [], show(report));
 
+describe("a table an upgrade leaves behind", { concurrency: 4 }, () => {
+  // The upgrade moves the notes to a new table and keeps the old one if it had rows; `extra` leaves another by mistake.
+  const module = (extra = "") => `${HEAD}
+    export function open(p, v) { const db = new DatabaseSync(p); guard(db, v); const c = ver(db);
+      if (c < v) { db.exec("BEGIN"); if (c < 1) db.exec(m1);
+        if (v === 2) { db.exec("CREATE TABLE entries (id INTEGER PRIMARY KEY, body TEXT)"); if (c === 1) db.exec("ALTER TABLE notes RENAME TO old_notes; CREATE INDEX old_body ON old_notes (body);${extra}"); else db.exec("DROP TABLE notes"); }
+        db.exec("PRAGMA user_version = " + v); db.exec("COMMIT"); }
+      return { ...wrap(db), seed: () => db.exec(v === 1 ? "INSERT INTO notes VALUES (1, 'a')" : "INSERT INTO entries VALUES (1, 'a')") }; }`;
+  const checks = ["fresh-equivalence"] as const;
+  const extra = `schema: { leftovers: { old_notes: "kept because it has notes" } },`;
+
+  it("is a difference from a fresh install", async () => {
+    fails(await run(module(), { checks }), /unexpected table old_notes/);
+  });
+
+  it("is allowed with its indexes when schema.leftovers names it, and no other is", async () => {
+    clean(await run(module(), { extra, checks }));
+    const report = await run(module(" CREATE TABLE stray (x);"), { extra, checks });
+    assert.deepEqual(messages(report), ["the upgraded database differs from a fresh install: unexpected table stray"], show(report));
+  });
+});
+
 describe("files that belong to the database", { concurrency: 4 }, () => {
   const sidecar = `sidecars: ["id"],`;
   const id = `const id = join(dirname(p), "id"); const c = ver(db);`;

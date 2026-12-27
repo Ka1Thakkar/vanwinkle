@@ -16,6 +16,9 @@ import { describeChange, Replay, type Change } from "./writes.ts";
  *   synced, not when the file is: fsync(2) says so. Names reach the disk in
  *   the order they changed, as on journaling file systems, so a synced
  *   directory brings every earlier change with it.
+ * - A file's size is kept with the names: a file that was cut to a new size
+ *   after a name changed is never found cut without that change. SQLite counts
+ *   on it when it deletes its journal, then shrinks the database after VACUUM.
  *
  * Not modelled: half-written sectors, disks that ignore a sync, and file
  * systems that reorder changes to names. What was there before the run counts
@@ -61,6 +64,8 @@ interface State {
 interface Pending {
   readonly names: Renaming[];
   readonly data: Map<Id, Change[]>;
+  /** Size changes that came after one of `names`, so they are only on disk if it is. */
+  readonly afterNames: Set<Change>;
 }
 
 const below = (path: string, directory: string) => path.startsWith(`${directory}/`);
@@ -80,12 +85,14 @@ function remove({ ids }: Pick<Names, "ids">, path: string): void {
 function advance(step: Step, pending: Pending, settle?: (names: readonly Renaming[], data: readonly (readonly [Id, readonly Change[]])[]) => void): void {
   if (step.kind === "name") pending.names.push(step.apply);
   else if (step.kind === "data") {
+    if (step.change.op === "T" && pending.names.length) pending.afterNames.add(step.change);
     const changes = pending.data.get(step.id);
     if (changes) changes.push(step.change);
     else pending.data.set(step.id, [step.change]);
   }
   else {
     const names = step.names ? pending.names.splice(0) : [];
+    if (step.names) pending.afterNames.clear();
     const ids = !step.data ? [] : step.id === undefined ? [...pending.data.keys()] : pending.data.has(step.id) ? [step.id] : [];
     settle?.(names, ids.map((id) => [id, pending.data.get(id)!] as const));
     for (const id of ids) pending.data.delete(id);
@@ -104,7 +111,7 @@ export class PowerLoss {
   readonly #store: string;
   /** The names that are synced. */
   readonly #names: Names;
-  readonly #pending: Pending = { names: [], data: new Map() };
+  readonly #pending: Pending = { names: [], data: new Map(), afterNames: new Set() };
   #done = 0;
 
   /** The arguments of `Replay`, which checks the recording first and throws `Unrecorded` when it is incomplete. */
@@ -139,7 +146,7 @@ export class PowerLoss {
     }
     const names: Names = { ids: new Map(this.#names.ids), modes: new Map(this.#names.modes) };
     if (keepNames) for (const apply of this.#pending.names) apply(names);
-    return this.#build(names, (id) => this.#keptOf(id, kept), label);
+    return this.#build(names, (id) => this.#keptOf(id, kept).filter((change) => keepNames || !this.#pending.afterNames.has(change)), label);
   }
 
   #keptOf(id: Id, kept: Kept): readonly Change[] {
@@ -204,7 +211,7 @@ export class PowerLoss {
   /** Turns the recording into steps, and picks the states to test. Returns a label for each moment, by its step. */
   #plan(now: Names): Map<number, { readonly label: string; readonly files: readonly string[] }> {
     const steps = this.#steps;
-    const pending: Pending = { names: [], data: new Map() };
+    const pending: Pending = { names: [], data: new Map(), afterNames: new Set() };
     const push = (step: Step) => { steps.push(step); advance(step, pending); };
     const name = (apply: Renaming) => { apply(now); push({ kind: "name", apply }); };
     const make = (path: string, id: Id, mode?: number) => name((names) => {

@@ -3,6 +3,19 @@
 Until 1.0, a minor version may change the config, the reports or what a check
 finds.
 
+## Unreleased
+
+- `schema.leftovers` names tables an upgrade leaves on purpose, which a fresh
+  install does not have.
+- The storage of an FTS3, FTS4 or FTS5 index is no longer compared as data:
+  rebuilding an index changes it. The indexed text and the number of documents
+  still are.
+- `power-loss` no longer reports a corrupt database after `VACUUM`: it shrank the
+  file without the deletion of the journal that came before.
+- When an old release opens a crashed database that already has a newer schema,
+  that is one finding instead of one for every difference between the schemas.
+  Its own data still has to be there.
+
 ## 0.1.0
 
 The first release.

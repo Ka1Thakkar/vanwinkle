@@ -99,6 +99,9 @@ describe("the command runtime", () => {
     assert.ok(messages(lost).some((m) => /probe output differs at \.notes\.length/.test(m)), show(lost));
     const opened = await run({ env: { BUG: "opens-newer" } });
     assert.ok(messages(opened).some((m) => /r1: opened a schema-2 database without refusing/.test(m)), show(opened));
+    // Said once, not as every difference between the two schemas.
+    const crashed = opened.findings.filter((f) => f.check === "crash").map((f) => f.message);
+    assert.deepEqual([...new Set(crashed)], ["r1 opened the crashed database without refusing, though its schema is already newer"], show(opened));
   });
 
   it("compares integers past 2^53 in probe output exactly", async () => {
