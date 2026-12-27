@@ -76,7 +76,7 @@ export async function checkStillOpen(context: Context, fixture: UpgradeSubject, 
 
     const reopened = await open(context, target, directory);
     const after = `after ${release.id} ${writes ? "wrote to" : "closed"} the database it still had open`;
-    if (reopened.result.status !== "ok") return add("fail", `${after}, ${target.id} cannot open it: ${why(reopened)}`, point);
+    if (reopened.result.status !== "ok") return add("fail", `${after}, ${target.id} cannot open it: ${why(reopened)}${result.status === "ok" ? "" : ` (the upgrade had failed with ${why(upgraded)})`}`, point);
     const state = stateOr(context, directory, (problem) => add("fail", `${after}, ${problem}`, point));
     if (!state) return;
     const now = { directory, state };
