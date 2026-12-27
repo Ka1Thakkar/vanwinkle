@@ -203,6 +203,7 @@ and at the end:
   or last half of one file's.
 - A created, renamed or deleted name is only certain once its directory is
   synced. Names reach the disk in the order they changed.
+- A file is not found cut to a new size without the names that changed before.
 
 This catches `PRAGMA synchronous = OFF`, and a file that is renamed over the
 database before it is synced, which can leave an empty database. SQLite's

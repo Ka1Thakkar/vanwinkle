@@ -79,6 +79,36 @@ describe("what losing power leaves", () => {
     assert.ok(![...all.values()].some((state) => !state.includes("b=beta") && state.includes("a=alpha")), [...all].join("\n"));
   });
 
+  it("a file cut short only with the names that changed before", async () => {
+    const all = await states("os.unlink('b'); os.truncate('a', 2)");
+    assert.deepEqual(new Set(all.values()), new Set(["a=alpha b=beta", "a=alpha"]), [...all].join("\n"));
+    const before = await states("os.truncate('a', 2); os.unlink('b')");
+    assert.ok([...before.values()].includes("a=al b=beta"), [...before].join("\n"));
+  });
+
+  it("a database that opens, when VACUUM shrinks it", async () => {
+    const start = scratch.directory("start");
+    const python = async (code: string, directory: string, env = process.env) => {
+      const run = await execute(["python3", "-c", `import sqlite3\ndb = sqlite3.connect('db', isolation_level=None)\n${code}`], directory, env, 60_000);
+      assert.equal(run.code, 0, run.stderr);
+      return run.stdout;
+    };
+    // The table to drop comes first, so that VACUUM moves the pages at the end, which hold data.
+    await python("db.execute('CREATE TABLE a (x)'); db.execute('CREATE TABLE b (x)'); db.executemany('INSERT INTO a VALUES (?)', [('a' * 3000,)] * 9); db.executemany('INSERT INTO b VALUES (?)', [('b' * 3000,)] * 9)", start);
+    const directory = scratch.copy(start);
+    const trace = join(scratch.directory("trace"), "trace");
+    await python("db.execute('DROP TABLE a'); db.execute('VACUUM')", directory, recordingEnvironment({ library, trace }, directory, process.env));
+    const power = new PowerLoss(scratch, "db", trace, start, directory);
+    try {
+      for (const event of power.events) {
+        const found = await python("print(db.execute('PRAGMA integrity_check').fetchone()[0], db.execute('SELECT count(*) FROM b').fetchone()[0])", power.stateAt(event, "state"));
+        assert.equal(found.trim(), "ok 9", event.label);
+      }
+    } finally {
+      power.close();
+    }
+  });
+
   it("labels whose file names can be hidden", async () => {
     const trace = join(scratch.directory("trace"), "trace");
     const start = scratch.directory("start");
