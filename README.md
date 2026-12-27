@@ -24,6 +24,7 @@ library, run through [commands](#apps-in-any-language), with the same checks.
 | `retreat` | Does every older release refuse a newer database without touching it? |
 | `crash` | If the upgrade is killed at any point, can the target finish it, and can the old release still open the file safely? |
 | `power-loss` | The same, if the power goes and writes that were not synced are lost? [Off by default.](#losing-power) |
+| `sqlite-versions` | Does the upgrade work, and give the same result, on [the other SQLite versions you list](#other-sqlite-versions)? |
 
 With the Node runtime, crash points are every SQL action outside a transaction, every write the app
 makes to files next to the database, every close, and a sample of points
@@ -194,6 +195,34 @@ It is a model, not a real disk. It tests a few states at each moment, not every
 combination, and leaves out torn sectors, disks that ignore a sync, and file
 systems that reorder renames. On macOS a plain `fsync` counts as a sync, though
 the drive may still hold the data in its cache.
+
+### Other SQLite versions
+
+Phones and distributions ship their own SQLite, often years old. A migration
+that works on yours can fail on theirs: `DROP COLUMN` needs 3.35, for example.
+List the versions your users have:
+
+```ts
+// with commands
+sqlite: [{ version: "3.32.2", library: "./sqlite-3.32.2/sqlite3.c" }],
+// with the node runtime
+sqlite: [{ version: "3.53.4", node: "./node_modules/electron/dist/electron" }],
+```
+
+The `sqlite-versions` check then creates a new database and upgrades every
+fixture with each of them, and compares the result with a normal upgrade.
+
+- `library` is a shared library, or the `sqlite3.c` from an
+  [amalgamation](https://www.sqlite.org/download.html), which is compiled once.
+  vanwinkle does not download it. The command has to load SQLite as a shared
+  library, not have its own built in, and must not need newer functions than
+  the library has.
+- `node` is another Node (22.18 or later) or Electron. `node:sqlite` is built
+  into it, so these are the only versions the node runtime can test.
+- `env` sets extra environment variables, if you choose the SQLite in your own way.
+
+SQLite writes its version into each database it changes. vanwinkle reads it
+back, and fails if another version did the work.
 
 ### Drizzle
 

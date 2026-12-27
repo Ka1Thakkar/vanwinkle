@@ -4,10 +4,13 @@ import { recordingEnvironment, type Recording } from "../crash/writes.ts";
 import { runCommands } from "./command.ts";
 import { DEFAULT_TIMEOUT_MS, runChild, type ChildOutcome } from "./node.ts";
 import type { ChildJob } from "./protocol.ts";
+import type { Engine } from "../sqlite/engines.ts";
 
 export type RunOptions = Partial<Pick<ChildJob, "op" | "probe" | "crash" | "abandon">> & {
   /** Record what the release writes (see `crash/writes.ts`). */
   readonly record?: Recording;
+  /** Another SQLite to run it on. */
+  readonly engine?: Engine;
 };
 
 /** Runs one release against the database in `workDir`, with whichever runtime the config uses. */
@@ -17,11 +20,12 @@ export async function runRelease(loaded: LoadedConfig, release: Release, workDir
   const { runtime } = loaded.config;
   if (isCommandRuntime(runtime)) {
     if (options.crash || options.abandon) throw new Error("The command runtime cannot stop a release partway");
-    return runCommands({ loaded, runtime, release, directory, workDir, op: options.op ?? "open", probe: options.probe, record: options.record, timeoutMs });
+    return runCommands({ loaded, runtime, release, directory, workDir, op: options.op ?? "open", probe: options.probe, record: options.record, env: options.engine?.env, timeoutMs });
   }
-  const { record, ...job } = options;
+  const { record, engine, ...job } = options;
+  const env = { ...process.env, ...engine?.env };
   return runChild({
     configPath: loaded.path, releaseId: release.id, modulePath: module!, directory,
     dbPath: join(workDir, loaded.database), workDir, op: "open", ...job,
-  }, timeoutMs, record && recordingEnvironment(record, workDir, process.env));
+  }, timeoutMs, { node: engine?.node, env: record ? recordingEnvironment(record, workDir, env) : env });
 }

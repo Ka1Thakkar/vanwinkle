@@ -16,12 +16,13 @@ import { plainValue } from "./plain.ts";
 import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
 import { runRelease, type RunOptions } from "./runtime/run.ts";
 import { GENERATED_UUID } from "./runtime/determinism.ts";
+import { libraryRejected, prepareEngine, writtenBy, type Engine } from "./sqlite/engines.ts";
 import { compareStates, healthProblems, missingFunction, registerStandIns, type CompareOptions, type DatabaseState } from "./sqlite/inspect.ts";
 
-export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash", "power-loss"] as const;
+export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash", "power-loss", "sqlite-versions"] as const;
 export type CheckName = (typeof CHECKS)[number];
 /** Checks that run once per fixture; the others report on the target or on releases. */
-export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash", "power-loss"];
+export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash", "power-loss", "sqlite-versions"];
 /** Checks on states an interrupted upgrade leaves, whose findings name the point. */
 type Interruption = "crash" | "power-loss";
 const interrupts = (check: CheckName): check is Interruption => check === "crash" || check === "power-loss";
@@ -115,6 +116,8 @@ interface Context {
   /** Files that belong to the database, by name. */
   readonly sidecars: readonly string[];
   readonly untested: Untested[];
+  /** Other versions of SQLite, for the sqlite-versions check. */
+  engines: readonly Engine[];
   /** Records what releases write, for the power-loss check, and with commands for the crash check. Undefined when neither needs it. */
   readonly recorder?: string;
   /** Asked for by name, so not being able to run one is a failure. */
@@ -129,7 +132,9 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   const commands = isCommandRuntime(loaded.config.runtime);
   const directory = fixturesDirectory(loaded, options.fixturesDir);
   const named = new Set<CheckName>(options.only ? [options.only.check] : options.checks ?? []);
-  const enabled = options.only || options.checks ? named : new Set(CHECKS.filter((name) => name !== "power-loss" || loaded.config.crash?.powerLoss));
+  const enabled = options.only || options.checks ? named : new Set(CHECKS.filter((name) =>
+    (name !== "power-loss" || loaded.config.crash?.powerLoss) && (name !== "sqlite-versions" || loaded.config.sqlite?.length)));
+  if (enabled.has("sqlite-versions") && !loaded.config.sqlite?.length) throw new Error("The sqlite-versions check needs sqlite in the config: the versions to test, and how to run them");
   let recorder: string | undefined;
   let noRecorder: string | undefined;
   const recorded = (["crash", "power-loss"] as const).filter((name) => enabled.has(name) && (commands || name === "power-loss"));
@@ -148,6 +153,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     scratch: new Scratch(),
     findings: [],
     enabled,
+    engines: [],
     recorder,
     named,
     jobs: options.jobs ?? Math.max(2, availableParallelism() - 1),
@@ -173,7 +179,9 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   // Private data is only ever kept on request.
   const keep = options.keep && (options.keepPrivate || !subjects.some((subject) => subject.private)) ? options.keep : undefined;
   if (keep) context.scratch = new Scratch(keep);
+  const libraries = new Scratch();
   try {
+    if (context.enabled.has("sqlite-versions")) context.engines = await usableEngines(context, libraries);
     const upgraded: { fixture: UpgradeSubject; golden: string }[] = [];
     for (const fixture of subjects) {
       let golden: string | undefined;
@@ -203,6 +211,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     if (context.enabled.has("same-version")) await checkSameVersion(context);
   } finally {
     context.scratch.dispose();
+    libraries.dispose();
     for (const subject of captured) {
       for (const problem of subject.verifyUnchanged()) context.findings.push({ check: "fixtures", severity: "fail", fixture: subject.id, message: problem });
     }
@@ -428,7 +437,59 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
 
   if (enabled.has("crash") && (context.recorder || !isCommandRuntime(loaded.config.runtime))) await checkInterruptions(context, "crash", fixture, fixtureRelease, atBase, atGolden);
   if (enabled.has("power-loss") && context.recorder) await checkInterruptions(context, "power-loss", fixture, fixtureRelease, atBase, atGolden);
+  if (enabled.has("sqlite-versions")) await checkSqliteVersions(context, fixture, base, atGolden);
   return golden;
+}
+
+/**
+ * The configured SQLite versions that really run. A new database shows it:
+ * SQLite writes its version into every file it changes. One that does not
+ * run is a failure, because the config asks for it.
+ */
+async function usableEngines(context: Context, libraries: Scratch): Promise<Engine[]> {
+  const { loaded } = context;
+  const { target } = loaded;
+  const results = await mapLimit(loaded.config.sqlite ?? [], context.jobs, async (configured): Promise<Engine | undefined> => {
+    const fail = (message: string) => void context.findings.push({ check: "sqlite-versions", severity: "fail", fixture: "target", message });
+    const { version } = configured;
+    let engine: Engine;
+    try {
+      engine = await prepareEngine(loaded, configured, libraries);
+    } catch (error) {
+      return fail(`SQLite ${version} was not tested: ${(error as Error).message}`);
+    }
+    const fresh = context.scratch.directory(`sqlite-${version}`);
+    const outcome = await open(context, target, fresh, { engine, probe: true });
+    if (outcome.result.status !== "ok") {
+      if (libraryRejected(outcome.stderr)) return fail(`SQLite ${version} was not tested: ${target.id} needs more than this library has: ${describe(outcome)}`);
+      fail(`with SQLite ${version}, ${target.id} could not create a new database: ${describe(outcome)}`);
+      return engine;
+    }
+    const used = writtenBy(fresh, loaded.database);
+    if (used === version) return engine;
+    return fail(`SQLite ${version} was not tested: ${used ? `${target.id} ran with ${used}. ${ANOTHER_SQLITE}` : `${target.id} left no database that shows which SQLite it ran with`}`);
+  });
+  return results.filter((engine) => engine !== undefined);
+}
+
+const ANOTHER_SQLITE = "Is the version right, and does the app load SQLite as a shared library instead of having its own?";
+
+/** Upgrading with another SQLite must work, and give what the usual one gives. */
+async function checkSqliteVersions(context: Context, fixture: UpgradeSubject, base: string, golden: { readonly directory: string; readonly state: DatabaseState }): Promise<void> {
+  const { loaded } = context;
+  const { target } = loaded;
+  await mapLimit(context.engines, context.jobs, async (engine) => {
+    const fail = (message: string) => context.findings.push({ check: "sqlite-versions", severity: "fail", fixture: fixture.id, message: `with SQLite ${engine.version}, ${message}` });
+    const directory = context.scratch.copy(base, `sqlite-${engine.version}`);
+    // The probe also shows whether the app can read with this version.
+    const outcome = await open(context, target, directory, { engine, probe: true });
+    if (outcome.result.status !== "ok") return void fail(`${target.id} failed on it: ${describe(outcome, fixture.private)}`);
+    const now = stateOr(context, directory, (problem) => fail(`after ${target.id} upgraded it, ${problem}`));
+    if (!now) return;
+    const used = fixture.schemaVersion < target.schemaVersion ? writtenBy(directory, loaded.database) : engine.version;
+    if (used !== engine.version) return void fail(`it was not tested: SQLite ${used} did the upgrade. ${ANOTHER_SQLITE}`);
+    for (const difference of differencesBetween(context, golden, { directory, state: now }, acrossRuns(context))) fail(`the upgraded database is different: ${difference}`);
+  });
 }
 
 type Row = Record<string, unknown>;
