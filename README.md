@@ -24,6 +24,7 @@ library, run through [commands](#apps-in-any-language), with the same checks.
 | `retreat` | Does every older release refuse a newer database without touching it? |
 | `crash` | If the upgrade is killed at any point, can the target finish it, and can the old release still open the file safely? |
 | `power-loss` | The same, if the power goes and writes that were not synced are lost? [Off by default.](#losing-power) |
+| `disk-full` | If the disk fills up during the upgrade, does the app notice, and can it finish once there is room? [Off by default.](#running-out-of-disk-space) |
 | `sqlite-versions` | Does the upgrade work, and give the same result, on [the other SQLite versions you list](#other-sqlite-versions)? |
 
 With the Node runtime, crash points are every SQL action outside a transaction, every write the app
@@ -33,7 +34,8 @@ database and no write was seen (another process did it, say), the check fails
 instead of passing untested. vanwinkle records one upgrade run, then reruns it
 once per point in a fresh process that kills itself (SIGKILL) at that point.
 Commands are crashed [another way](#apps-in-any-language). Both test process
-crashes; [losing power](#losing-power) is a check of its own.
+crashes; [losing power](#losing-power) and [a full disk](#running-out-of-disk-space) are
+checks of their own.
 
 An app that migrates in autocommit mode makes every statement a crash point,
 which can mean thousands of runs. `crash: { maxPoints: 40 }` caps the points
@@ -195,6 +197,39 @@ It is a model, not a real disk. It tests a few states at each moment, not every
 combination, and leaves out torn sectors, disks that ignore a sync, and file
 systems that reorder renames. On macOS a plain `fsync` counts as a sync, though
 the drive may still hold the data in its cache.
+
+### Running out of disk space
+
+Upgrades need room: for a backup, a rebuilt table, the journal. A user who has
+none left gets a write that fails, not a process that dies. The `disk-full`
+check covers that, and is off unless you ask for it, with
+`--checks disk-full` or in the config:
+
+```ts
+crash: { diskFull: true },
+```
+
+It records the upgrade as `power-loss` does, with the same needs and blind
+spots, and notes each write that makes a file longer. Then it reruns the upgrade
+once per point, and from that write on, every write that needs room fails with
+`ENOSPC`. The first such write to a file and of each transaction in the WAL is
+always tested; the others are sampled. At each point:
+
+- The release may fail, which is the right thing to do. If it reports no error,
+  the upgrade has to be complete.
+- Once there is room again, the target has to finish the upgrade, and the old
+  release has to refuse the database or find its data intact.
+- Files left behind are a warning, and a failure if a second try leaves more.
+
+This catches an upgrade that swallows the error, one that stops between two
+transactions and cannot go on, and a file that is emptied before its new
+content is written.
+
+Writing over what a file already has, creating an empty file and cloning one
+always work, and deleting files does not make room again. Files outside the
+database's directory, such as SQLite's temporary files, are not limited. On
+Linux, what a C program writes through `stdio` is only refused when it is
+flushed or closed.
 
 ### Other SQLite versions
 

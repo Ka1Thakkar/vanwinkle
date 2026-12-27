@@ -9,6 +9,9 @@
  * Calls that force changes to disk are recorded too, for what losing power
  * can leave behind.
  *
+ * With VANWINKLE_RECORD_ROOM it also counts the writes that need more room on
+ * the disk, and from a given one on refuses them, as a full disk does.
+ *
  * A record is written with one append, after the call and before it returns.
  * So changes ordered by a lock, a pipe or a thread join are in the trace in
  * that order, across threads and processes, without a lock here.
@@ -48,6 +51,7 @@ extern int fdatasync(int); /* exists, but no header declares it */
 #define HOOK(ret, name, params) HOOK_AS(name, name, ret, params)
 #else
 #include <dlfcn.h>
+#include <stdio_ext.h>
 #include <sys/ioctl.h>
 #include <sys/sendfile.h>
 #include <sys/syscall.h>
@@ -86,6 +90,8 @@ static size_t root_length;
 static int trace = -1;
 static dev_t trace_device;
 static ino_t trace_inode;
+/* Shared by every process of the run: how many writes that need room succeed, and how many there were. */
+static struct room { uint64_t limit, count; } *room;
 static int configured; /* 0: not looked yet, 1: recording, -1: off */
 
 static void open_trace(void) {
@@ -108,6 +114,13 @@ static int recording(void) {
   strcpy(trace_path, file);
   root_length = strlen(root);
   open_trace();
+  const char *shared = getenv("VANWINKLE_RECORD_ROOM");
+  int fd = shared ? REAL(open)(shared, O_RDWR | O_CLOEXEC) : -1;
+  if (fd >= 0) {
+    void *mapped = mmap(NULL, sizeof *room, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mapped != MAP_FAILED) room = mapped;
+    close(fd);
+  }
   configured = 1;
   return 1;
 }
@@ -224,6 +237,52 @@ static void put_descriptor(int fd, uint32_t durable) {
   struct stat st;
   const char *relative = descriptor_path(fd, buffer, &st);
   if (relative) put(buffer, relative, durable);
+}
+
+/*
+ * N: a write that needs room, before it happens. Its place in the count is
+ * the mode, and its length the second name. True when the disk is full.
+ */
+static int refused(const char *relative, off_t offset, size_t length) {
+  char size[32];
+  snprintf(size, sizeof size, "%zu", length);
+  uint64_t place = __atomic_fetch_add(&room->count, 1, __ATOMIC_SEQ_CST);
+  emit('N', relative, size, (uint32_t)place, offset, NULL, 0, 0);
+  return place >= room->limit;
+}
+
+#ifdef __APPLE__
+/* Set during a copy that was already asked about as a whole. */
+static __thread int copying;
+#else
+#define copying 0
+#endif
+
+/*
+ * Whether the disk is too full for a write, which then must fail with ENOSPC.
+ * Only a write past the end of a file needs room. Creating an empty file does
+ * not, and neither does setting a size, which leaves a hole.
+ */
+static int full(int fd, off_t offset, size_t length) {
+  if (!length || !recording() || !room || copying) return 0;
+  int saved = errno, result = 0;
+  char buffer[PATH_MAX];
+  struct stat st;
+  const char *relative = descriptor_path(fd, buffer, &st);
+  if (relative) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags != -1 && (flags & O_APPEND)) offset = st.st_size;
+    else if (offset < 0) offset = lseek(fd, 0, SEEK_CUR);
+    if (offset + (off_t)length > st.st_size) result = refused(relative, offset, length);
+  }
+  errno = result ? ENOSPC : saved;
+  return result;
+}
+
+static size_t total(const struct iovec *parts, int count) {
+  size_t length = 0;
+  for (int i = 0; i < count; i++) length += parts[i].iov_len;
+  return length;
 }
 
 static void wrote(int fd, off_t offset, const struct iovec *data, int count, ssize_t length) {
@@ -407,17 +466,20 @@ HOOK(char *, mkdtemp, (char *template)) {
   return path;
 }
 HOOK(ssize_t, write, (int fd, const void *data, size_t length)) {
+  if (full(fd, -1, length)) return -1;
   ssize_t done = REAL(write)(fd, data, length);
   struct iovec part = { (void *)data, length };
   wrote(fd, -1, &part, 1, done);
   return done;
 }
 HOOK(ssize_t, writev, (int fd, const struct iovec *parts, int count)) {
+  if (full(fd, -1, total(parts, count))) return -1;
   ssize_t done = REAL(writev)(fd, parts, count);
   wrote(fd, -1, parts, count, done);
   return done;
 }
 HOOK(ssize_t, pwrite, (int fd, const void *data, size_t length, off_t offset)) {
+  if (full(fd, offset, length)) return -1;
   ssize_t done = REAL(pwrite)(fd, data, length, offset);
   struct iovec part = { (void *)data, length };
   wrote(fd, offset, &part, 1, done);
@@ -526,6 +588,7 @@ HOOK(int, fchmodat, (int dirfd, const char *path, mode_t mode, int flags)) {
 #ifdef __APPLE__
 
 HOOK(ssize_t, pwritev, (int fd, const struct iovec *parts, int count, off_t offset)) {
+  if (full(fd, offset, total(parts, count))) return -1;
   ssize_t done = pwritev(fd, parts, count, offset);
   wrote(fd, offset, parts, count, done);
   return done;
@@ -555,13 +618,32 @@ HOOK(int, fclonefileat, (int from, int to_dir, const char *to, uint32_t flags)) 
   if (result == 0) put_path(to_dir, to, 1);
   return result;
 }
+/* A clone shares its data with the original, so it needs no room. */
+static int copy_refused(const char *from, const char *to, copyfile_flags_t flags) {
+  if (!to || !(flags & COPYFILE_DATA) || (flags & (COPYFILE_CLONE | COPYFILE_CLONE_FORCE)) || !recording() || !room) return 0;
+  int saved = errno, result = 0;
+  char buffer[PATH_MAX];
+  struct stat st;
+  if (stat(from, &st) == 0 && S_ISREG(st.st_mode) && st.st_size && resolve(AT_FDCWD, to, buffer) && inside(buffer)) {
+    result = refused(inside(buffer), 0, (size_t)st.st_size);
+  }
+  errno = result ? ENOSPC : saved;
+  return result;
+}
 HOOK(int, copyfile, (const char *from, const char *to, copyfile_state_t state, copyfile_flags_t flags)) {
+  if (copy_refused(from, to, flags)) return -1;
+  copying++;
   int result = copyfile(from, to, state, flags);
+  copying--;
   if (result == 0 && to) put_path(AT_FDCWD, to, (flags & (COPYFILE_CLONE | COPYFILE_CLONE_FORCE)) != 0);
   return result;
 }
 HOOK(int, fcopyfile, (int from, int to, copyfile_state_t state, copyfile_flags_t flags)) {
+  struct stat st;
+  if ((flags & COPYFILE_DATA) && fstat(from, &st) == 0 && full(to, 0, (size_t)st.st_size)) return -1;
+  copying++;
   int result = fcopyfile(from, to, state, flags);
+  copying--;
   if (result == 0 && recording()) { int saved = errno; put_descriptor(to, 0); errno = saved; }
   return result;
 }
@@ -596,17 +678,20 @@ HOOK(int, openat_nocancel, (int dirfd, const char *path, int flags, ...)) {
   return fd;
 }
 HOOK(ssize_t, write_nocancel, (int fd, const void *data, size_t length)) {
+  if (full(fd, -1, length)) return -1;
   ssize_t done = write_nocancel(fd, data, length);
   struct iovec part = { (void *)data, length };
   wrote(fd, -1, &part, 1, done);
   return done;
 }
 HOOK(ssize_t, writev_nocancel, (int fd, const struct iovec *parts, int count)) {
+  if (full(fd, -1, total(parts, count))) return -1;
   ssize_t done = writev_nocancel(fd, parts, count);
   wrote(fd, -1, parts, count, done);
   return done;
 }
 HOOK(ssize_t, pwrite_nocancel, (int fd, const void *data, size_t length, off_t offset)) {
+  if (full(fd, offset, length)) return -1;
   ssize_t done = pwrite_nocancel(fd, data, length, offset);
   struct iovec part = { (void *)data, length };
   wrote(fd, offset, &part, 1, done);
@@ -641,22 +726,40 @@ static void copied(int fd, off_t offset, ssize_t length) {
   errno = saved;
 }
 
+/* `full` for a copy, which may ask for more than the source has left. */
+static int copy_full(int to, off_t to_offset, int from, off_t from_offset, size_t length) {
+  if (!room) return 0;
+  int saved = errno;
+  struct stat st;
+  if (fstat(from, &st) == 0 && S_ISREG(st.st_mode)) {
+    if (from_offset < 0) from_offset = lseek(from, 0, SEEK_CUR);
+    off_t left = st.st_size > from_offset ? st.st_size - from_offset : 0;
+    if ((uint64_t)left < length) length = (size_t)left;
+  }
+  errno = saved;
+  return full(to, to_offset, length);
+}
+
 HOOK(ssize_t, pwritev, (int fd, const struct iovec *parts, int count, off_t offset)) {
+  if (full(fd, offset, total(parts, count))) return -1;
   ssize_t done = REAL(pwritev)(fd, parts, count, offset);
   wrote(fd, offset, parts, count, done);
   return done;
 }
 HOOK(int, fallocate, (int fd, int mode, off_t offset, off_t length)) {
+  if (!(mode & ~FALLOC_FL_KEEP_SIZE) && full(fd, offset, (size_t)length)) return -1;
   int result = REAL(fallocate)(fd, mode, offset, length);
   if (result == 0) { if (mode) put_descriptor(fd, 0); else resized(fd); }
   return result;
 }
 HOOK(int, posix_fallocate, (int fd, off_t offset, off_t length)) {
+  if (full(fd, offset, (size_t)length)) return ENOSPC;
   int result = REAL(posix_fallocate)(fd, offset, length);
   if (result == 0) resized(fd);
   return result;
 }
 HOOK(ssize_t, sendfile, (int to, int from, off_t *offset, size_t length)) {
+  if (copy_full(to, -1, from, offset ? *offset : -1, length)) return -1;
   ssize_t done = REAL(sendfile)(to, from, offset, length);
   copied(to, -1, done);
   return done;
@@ -693,6 +796,7 @@ HOOK(long, syscall, (long number, ...)) {
   va_end(list);
 #ifdef SYS_copy_file_range
   if (number == SYS_copy_file_range) {
+    if (copy_full((int)c, d ? (off_t)*(int64_t *)d : -1, (int)a, b ? (off_t)*(int64_t *)b : -1, (size_t)e)) return -1;
     long done = REAL(syscall)(number, a, b, c, d, e, f);
     copied((int)c, d ? (off_t)(*(int64_t *)d - done) : -1, done);
     return done;
@@ -708,7 +812,8 @@ HOOK(long, syscall, (long number, ...)) {
 
 /*
  * The C library's own buffered output does not go through write() above, so
- * the file is recorded whole when it is flushed or closed.
+ * the file is recorded whole when it is flushed or closed. What it wrote before
+ * that, when its buffer was full, cannot be refused.
  */
 static void stream_opened(FILE *file, const char *mode) {
   if (!file || !strpbrk(mode, "wa")) return;
@@ -724,6 +829,8 @@ HOOK(FILE *, fopen, (const char *path, const char *mode)) {
   return file;
 }
 HOOK(int, fflush, (FILE *file)) {
+  int to = room ? writes(file) : -1;
+  if (to >= 0 && full(to, -1, __fpending(file))) return EOF;
   int result = REAL(fflush)(file);
   int saved = errno, fd = writes(file);
   if (fd >= 0) put_descriptor(fd, 0);
@@ -732,6 +839,12 @@ HOOK(int, fflush, (FILE *file)) {
 }
 HOOK(int, fclose, (FILE *file)) {
   int saved = errno, fd = writes(file);
+  if (fd >= 0 && room && full(fd, -1, __fpending(file))) {
+    __fpurge(file);
+    REAL(fclose)(file);
+    errno = ENOSPC;
+    return EOF;
+  }
   if (fd >= 0) { REAL(fflush)(file); put_descriptor(fd, 0); }
   errno = saved;
   return REAL(fclose)(file);
@@ -764,12 +877,14 @@ HOOK(int, mkstemp64, (char *template)) { int fd = REAL(mkstemp64)(template); ope
 HOOK(int, mkstemps64, (char *template, int suffix)) { int fd = REAL(mkstemps64)(template, suffix); opened(fd, O_CREAT); return fd; }
 HOOK(int, mkostemp64, (char *template, int flags)) { int fd = REAL(mkostemp64)(template, flags); opened(fd, O_CREAT); return fd; }
 HOOK(ssize_t, pwrite64, (int fd, const void *data, size_t length, off64_t offset)) {
+  if (full(fd, offset, length)) return -1;
   ssize_t done = REAL(pwrite64)(fd, data, length, offset);
   struct iovec part = { (void *)data, length };
   wrote(fd, offset, &part, 1, done);
   return done;
 }
 HOOK(ssize_t, pwritev64, (int fd, const struct iovec *parts, int count, off64_t offset)) {
+  if (full(fd, offset, total(parts, count))) return -1;
   ssize_t done = REAL(pwritev64)(fd, parts, count, offset);
   wrote(fd, offset, parts, count, done);
   return done;
@@ -777,15 +892,27 @@ HOOK(ssize_t, pwritev64, (int fd, const struct iovec *parts, int count, off64_t 
 HOOK(int, ftruncate64, (int fd, off64_t length)) { int result = REAL(ftruncate64)(fd, length); if (result == 0) resized(fd); return result; }
 HOOK(int, truncate64, (const char *path, off64_t length)) { int result = REAL(truncate64)(path, length); if (result == 0) resized_path(path); return result; }
 HOOK(int, fallocate64, (int fd, int mode, off64_t offset, off64_t length)) {
+  if (!(mode & ~FALLOC_FL_KEEP_SIZE) && full(fd, offset, (size_t)length)) return -1;
   int result = REAL(fallocate64)(fd, mode, offset, length);
   if (result == 0) { if (mode) put_descriptor(fd, 0); else resized(fd); }
   return result;
 }
-HOOK(int, posix_fallocate64, (int fd, off64_t offset, off64_t length)) { int result = REAL(posix_fallocate64)(fd, offset, length); if (result == 0) resized(fd); return result; }
-HOOK(ssize_t, sendfile64, (int to, int from, off64_t *offset, size_t length)) { ssize_t done = REAL(sendfile64)(to, from, offset, length); copied(to, -1, done); return done; }
+HOOK(int, posix_fallocate64, (int fd, off64_t offset, off64_t length)) {
+  if (full(fd, offset, (size_t)length)) return ENOSPC;
+  int result = REAL(posix_fallocate64)(fd, offset, length);
+  if (result == 0) resized(fd);
+  return result;
+}
+HOOK(ssize_t, sendfile64, (int to, int from, off64_t *offset, size_t length)) {
+  if (copy_full(to, -1, from, offset ? *offset : -1, length)) return -1;
+  ssize_t done = REAL(sendfile64)(to, from, offset, length);
+  copied(to, -1, done);
+  return done;
+}
 HOOK(FILE *, fopen64, (const char *path, const char *mode)) { FILE *file = REAL(fopen64)(path, mode); stream_opened(file, mode); return file; }
 #if __GLIBC_PREREQ(2, 27)
 HOOK(ssize_t, copy_file_range, (int from, off64_t *from_offset, int to, off64_t *to_offset, size_t length, unsigned int flags)) {
+  if (copy_full(to, to_offset ? *to_offset : -1, from, from_offset ? *from_offset : -1, length)) return -1;
   ssize_t done = REAL(copy_file_range)(from, from_offset, to, to_offset, length, flags);
   copied(to, to_offset ? *to_offset - done : -1, done);
   return done;
