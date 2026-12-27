@@ -7,7 +7,7 @@ later. vanwinkle checks that their data survives: every old release upgrading
 straight to the current one, migrations interrupted partway, and older apps
 opening databases a newer version already touched.
 
-Status: early, SQLite only. Apps whose database code runs on Node with
+Status: early (0.x), SQLite only, on Linux and macOS. Apps whose database code runs on Node with
 `node:sqlite` run directly. Apps in any other language, or with another SQLite
 library, run through [commands](#apps-in-any-language), with the same checks.
 
@@ -54,6 +54,14 @@ Files listed in `sidecars` count as part of the database: losing or changing
 one fails the same checks as losing data. Work a release starts and leaves
 running is waited for after `runtime.close`, so an error in it fails the
 upgrade; after 5 seconds it is cut off with a warning.
+
+## Install
+
+```sh
+npm install --save-dev vanwinkle
+```
+
+It needs Node 24 or later. The [GitHub Action](#github-action) needs no install.
 
 ## Usage
 
@@ -449,7 +457,7 @@ databases are deleted as usual unless you pass `--keep-private`.
   with:
     fetch-depth: 0        # needed when releases are built from git history
 - run: npm ci             # if your config or releases import your dependencies
-- uses: Ka1Thakkar/vanwinkle@main
+- uses: Ka1Thakkar/vanwinkle@v0.1.0
   with:
     config: vanwinkle.config.ts
 ```
@@ -495,6 +503,10 @@ for all of them.
 npm install
 npm run check    # typecheck + tests
 ```
+
+vanwinkle runs from its TypeScript sources here and in the GitHub Action. The npm
+package has them compiled (`npm run build`), because Node does not run TypeScript
+from `node_modules`.
 
 The tests drive a small synthetic notes app (`test/subject/app.mjs`) with one
 switchable bug per check, and a TypeScript workspace version of it committed

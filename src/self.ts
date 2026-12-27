@@ -6,12 +6,13 @@
  * CLI and by each child process, before any config is loaded.
  */
 import { registerHooks } from "node:module";
+import { OWN_FORMAT, ownFile } from "./own.ts";
 
-const self = new URL("./index.ts", import.meta.url).href;
+const self = new URL(ownFile("./index"), import.meta.url).href;
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "vanwinkle") return { url: self, format: "module-typescript", shortCircuit: true };
+    if (specifier === "vanwinkle") return { url: self, format: OWN_FORMAT, shortCircuit: true };
     return nextResolve(specifier, context);
   },
 });

@@ -3,9 +3,10 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { releasePath, trackChild, trackedDirectory } from "../cleanup.ts";
+import { ownFile } from "../own.ts";
 import type { ChildJob, ChildResult } from "./protocol.ts";
 
-const childEntry = join(import.meta.dirname, "child.ts");
+const childEntry = join(import.meta.dirname, ownFile("child"));
 
 export interface ChildOutcome {
   readonly result: ChildResult | { readonly status: "crashed"; readonly message: string };

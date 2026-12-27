@@ -26,6 +26,7 @@ import sqlite from "node:sqlite";
 import { killSelf } from "./kill.ts";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
+import { OWN_FORMAT, ownFile } from "../own.ts";
 import { pragmaWrite, splitStatements, statementLabel } from "../sqlite/sql.ts";
 
 export interface CrashEvent {
@@ -207,11 +208,11 @@ export function installCrashInstrumentation(
     if (inside(args[1])) fileEvent("sqlite.backup", [args[1]]);
     return realBackup.apply(this, args);
   };
-  const facade = new URL("./sqlite.ts", import.meta.url).href;
+  const facade = new URL(ownFile("./sqlite"), import.meta.url).href;
   registerHooks({
     resolve: (specifier, context, next) =>
       specifier === "node:sqlite" && context.parentURL !== facade && context.conditions.includes("import")
-        ? { url: facade, format: "module-typescript", shortCircuit: true }
+        ? { url: facade, format: OWN_FORMAT, shortCircuit: true }
         : next(specifier, context),
   });
   syncBuiltinESMExports();
