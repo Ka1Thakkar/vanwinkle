@@ -54,6 +54,8 @@ export interface CommandRun {
   readonly timeoutMs: number;
   /** Records what `open` writes to the work directory. */
   readonly record?: Recording;
+  /** On top of the config's. */
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 /** Runs one release against one database with the config's commands. */
@@ -65,7 +67,7 @@ export async function runCommands(run: CommandRun): Promise<ChildOutcome> {
       config: loaded.directory, directory: run.directory, release: release.id,
       version: String(release.schemaVersion), db: join(directory, loaded.database),
     };
-    const env = commandEnvironment(runtime, values);
+    const env = { ...commandEnvironment(runtime, values), ...run.env };
     return execute(resolveCommand(command, release, values), run.directory, record ? recordingEnvironment(record, directory, env) : env, run.timeoutMs);
   };
 

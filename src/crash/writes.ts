@@ -1,12 +1,10 @@
-import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
-  chmodSync, closeSync, copyFileSync, existsSync, fstatSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  chmodSync, closeSync, copyFileSync, existsSync, fstatSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync,
   readFileSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { promisify } from "node:util";
+import { compileLibrary } from "../compile.ts";
 import { firstDifferentFile, type Scratch } from "../files.ts";
 import { stableLabel, type CrashEvent } from "./instrument.ts";
 
@@ -23,39 +21,12 @@ export interface Recording {
 }
 
 const SOURCE = join(import.meta.dirname, "../../native/recorder.c");
-const FLAGS: Partial<Record<NodeJS.Platform, readonly string[]>> = {
-  // Both architectures, so that programs running under Rosetta are recorded too.
-  darwin: ["-dynamiclib", "-arch", "arm64", "-arch", "x86_64"],
-  linux: ["-shared", "-fPIC", "-U_FORTIFY_SOURCE"],
-};
 
 /** Compiles the recorder once per cache directory. Throws with the reason when it cannot. */
-export async function recorderLibrary(cacheDirectory: string): Promise<string> {
-  const flags = FLAGS[process.platform];
-  if (!flags) throw new Error(`recording a command's writes works on Linux and macOS, not on ${process.platform}`);
-  const compiler = (process.env.CC || "cc").trim().split(/\s+/);
-  const key = createHash("sha256")
-    .update(JSON.stringify([readFileSync(SOURCE, "utf8"), flags, compiler, process.platform, process.arch]))
-    .digest("hex").slice(0, 24);
-  const directory = join(cacheDirectory, "recorder");
-  const library = join(directory, `${key}.${process.platform === "darwin" ? "dylib" : "so"}`);
-  if (existsSync(library)) return library;
-  mkdirSync(directory, { recursive: true });
-  const staging = mkdtempSync(join(directory, ".build-"));
-  try {
-    const output = join(staging, "recorder");
-    await promisify(execFile)(compiler[0]!, [...compiler.slice(1), "-O2", ...flags, "-o", output, SOURCE, ...(process.platform === "linux" ? ["-ldl"] : [])]);
-    renameSync(output, library);
-  } catch (error) {
-    const { code, stderr, message } = error as NodeJS.ErrnoException & { stderr?: string };
-    throw new Error(code === "ENOENT"
-      ? `recording a command's writes needs a C compiler, and there is no ${compiler[0]} (CC names another)`
-      : `compiling the write recorder failed: ${(stderr?.trim() || message).split("\n").slice(0, 5).join(" | ")}`);
-  } finally {
-    rmSync(staging, { recursive: true, force: true });
-  }
-  return library;
-}
+export const recorderLibrary = (cacheDirectory: string): Promise<string> => compileLibrary({
+  what: "recording what a release writes", source: SOURCE, cacheDirectory, folder: "recorder",
+  flags: { linux: ["-U_FORTIFY_SOURCE"] }, libraries: { linux: ["-ldl"] },
+});
 
 /** What separates libraries in LD_PRELOAD (both) and DYLD_INSERT_LIBRARIES (the colon). There is no way to quote them. */
 const UNLOADABLE = /[\s:]/;

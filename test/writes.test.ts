@@ -123,7 +123,7 @@ os._exit(0)`));
       process.env.CC = "no-such-compiler";
       await assert.rejects(recorderLibrary(join(root, "other")), /needs a C compiler, and there is no no-such-compiler/);
       process.env.CC = "false";
-      await assert.rejects(recorderLibrary(join(root, "other")), /compiling the write recorder failed/);
+      await assert.rejects(recorderLibrary(join(root, "other")), /recording what a release writes failed/);
     } finally {
       if (CC === undefined) delete process.env.CC;
       else process.env.CC = CC;

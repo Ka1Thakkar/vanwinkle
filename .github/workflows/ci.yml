@@ -27,6 +27,13 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Fetch an old SQLite to test with
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSf --retry 3 -O https://www.sqlite.org/2020/sqlite-amalgamation-3320200.zip
+          echo "7e1ebd182a61682f94b67df24c3e6563ace182126139315b659f25511e2d0b5d  sqlite-amalgamation-3320200.zip" | shasum -a 256 -c
+          unzip -q sqlite-amalgamation-3320200.zip
+          echo "VANWINKLE_TEST_SQLITE=$RUNNER_TEMP/sqlite-amalgamation-3320200/sqlite3.c" >> "$GITHUB_ENV"
       - run: npm run check
 
   # Runs the Action from this commit on the test app, once clean and once with a planted bug.

@@ -84,9 +84,9 @@ describe("the command runtime", () => {
       const report = await check({ configPath });
       assert.deepEqual(report.findings, [], show(report));
       assert.deepEqual(report.untested.map(({ check: name, fixture }) => `${name}/${fixture}`), ["crash/schema-1", "crash/schema-2"]);
-      assert.match(formatReport(report), /not run: recording a command's writes needs a C compiler/);
-      assert.match(formatJUnit(report), /classname="vanwinkle\.crash" name="schema-1">\n\s+<skipped message="could not run: recording a command/);
-      await assert.rejects(check({ configPath, checks: ["crash"] }), /The crash check cannot run: recording a command's writes needs a C compiler/);
+      assert.match(formatReport(report), /not run: recording what a release writes needs a C compiler/);
+      assert.match(formatJUnit(report), /classname="vanwinkle\.crash" name="schema-1">\n\s+<skipped message="could not run: recording what a release writes/);
+      await assert.rejects(check({ configPath, checks: ["crash"] }), /The crash check cannot run: recording what a release writes needs a C compiler/);
     } finally {
       if (CC === undefined) delete process.env.CC;
       else process.env.CC = CC;

@@ -74,6 +74,25 @@ export interface CommandRuntime {
   };
 }
 
+/**
+ * Another SQLite to test upgrades with, such as the oldest one your users
+ * have. Give `node` with the node runtime, and `library` or `env` with commands.
+ */
+export interface SqliteEngine {
+  /** Such as `3.32.2`. A run that turns out to use another version fails. */
+  readonly version: string;
+  /** Another Node (22.18 or later) or Electron program, which brings its own SQLite. Relative to the config file. */
+  readonly node?: string;
+  /**
+   * A shared library, or SQLite's `sqlite3.c`, which is compiled once. The
+   * commands must load SQLite as a shared library to use it. Relative to the
+   * config file.
+   */
+  readonly library?: string;
+  /** Extra environment, for example to choose the SQLite in your own way. */
+  readonly env?: Readonly<Record<string, string>>;
+}
+
 export const isCommandRuntime = (runtime: Runtime | CommandRuntime): runtime is CommandRuntime => runtime.command !== undefined;
 
 /**
@@ -121,6 +140,8 @@ export interface Config {
   readonly target?: string;
   /** How to drive the releases: functions that call a JavaScript module, or commands. */
   readonly runtime: Runtime | CommandRuntime;
+  /** Other versions of SQLite to upgrade with, in the `sqlite-versions` check. */
+  readonly sqlite?: readonly SqliteEngine[];
   /** For a migration tool that does not keep the schema version in `user_version`, such as `drizzle()`. */
   readonly migrations?: MigrationFormat;
   /** How releases refuse a newer database. */
@@ -254,6 +275,14 @@ export async function loadConfig(path: string): Promise<LoadedConfig> {
   whole("crash.maxPoints", config.crash?.maxPoints, 1);
   whole("crash.sampleInTransaction", config.crash?.sampleInTransaction, 0);
   whole("fixtures.walPending", config.fixtures?.walPending, 0);
+  const versions = new Set<string>();
+  for (const { version, node, library, env } of config.sqlite ?? []) {
+    if (!/^3\.\d+\.\d+$/.test(version)) throw new Error(`sqlite: a version looks like 3.32.2, got ${version}`);
+    if (versions.has(version)) throw new Error(`sqlite: ${version} is listed twice`);
+    versions.add(version);
+    if (commands ? node : library) throw new Error(`sqlite ${version}: ${commands ? "node is for the node runtime; with commands, use library or env" : "library is for commands; the node runtime needs another node"}`);
+    if (!node && !library && !env) throw new Error(`sqlite ${version}: say how to run it, with ${commands ? "library or env" : "node"}`);
+  }
   const target = config.target
     ? config.releases.find((release) => release.id === config.target)
     : config.releases.at(-1);
