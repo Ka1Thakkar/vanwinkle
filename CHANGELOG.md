@@ -3,7 +3,9 @@
 Until 1.0, a minor version may change the config, the reports or what a check
 finds.
 
-## Unreleased
+## 0.2.0
+
+What running it on apps it was not built around turned up.
 
 - `schema.leftovers` names tables an upgrade leaves on purpose, which a fresh
   install does not have.
