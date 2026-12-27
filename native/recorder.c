@@ -285,7 +285,7 @@ static size_t total(const struct iovec *parts, int count) {
   return length;
 }
 
-static void wrote(int fd, off_t offset, const struct iovec *data, int count, ssize_t length) {
+static void wrote_as(int durable, int fd, off_t offset, const struct iovec *data, int count, ssize_t length) {
   if (length <= 0 || !recording()) return;
   int saved = errno;
   char buffer[PATH_MAX];
@@ -295,10 +295,12 @@ static void wrote(int fd, off_t offset, const struct iovec *data, int count, ssi
     /* Without an offset of its own, the write ended where the descriptor is now. */
     if (offset < 0) offset = lseek(fd, 0, SEEK_CUR) - length;
     int flags = fcntl(fd, F_GETFL);
-    emit_as(flags != -1 && (flags & (O_SYNC | O_DSYNC)) != 0, 'W', relative, NULL, st.st_mode & 07777, offset, data, count, (size_t)length);
+    emit_as(durable || (flags != -1 && (flags & (O_SYNC | O_DSYNC)) != 0), 'W', relative, NULL, st.st_mode & 07777, offset, data, count, (size_t)length);
   }
   errno = saved;
 }
+
+#define wrote(...) wrote_as(0, __VA_ARGS__)
 
 static void opened(int fd, int flags) {
   if (fd < 0 || !(flags & (O_CREAT | O_TRUNC)) || !recording()) return;
@@ -746,6 +748,29 @@ HOOK(ssize_t, pwritev, (int fd, const struct iovec *parts, int count, off_t offs
   wrote(fd, offset, parts, count, done);
   return done;
 }
+/* pwritev with flags for this one write, in glibc 2.26 and musl 1.2.5. Python's os.pwritev is this one. */
+#ifndef RWF_DSYNC
+#define RWF_DSYNC 2
+#endif
+#ifndef RWF_SYNC
+#define RWF_SYNC 4
+#endif
+#ifndef RWF_APPEND
+#define RWF_APPEND 16
+#endif
+extern ssize_t pwritev2(int, const struct iovec *, int, off_t, int);
+static off_t size_of(int fd) {
+  struct stat st;
+  return fstat(fd, &st) == 0 ? st.st_size : 0;
+}
+#define PWRITEV2(name, offset_type) \
+  HOOK(ssize_t, name, (int fd, const struct iovec *parts, int count, offset_type offset, int flags)) { \
+    if (full(fd, flags & RWF_APPEND ? size_of(fd) : offset, total(parts, count))) return -1; \
+    ssize_t done = REAL(name)(fd, parts, count, offset, flags); \
+    if (done > 0) wrote_as((flags & (RWF_SYNC | RWF_DSYNC)) != 0, fd, flags & RWF_APPEND ? size_of(fd) - done : offset, parts, count, done); \
+    return done; \
+  }
+PWRITEV2(pwritev2, off_t)
 HOOK(int, fallocate, (int fd, int mode, off_t offset, off_t length)) {
   if (!(mode & ~FALLOC_FL_KEEP_SIZE) && full(fd, offset, (size_t)length)) return -1;
   int result = REAL(fallocate)(fd, mode, offset, length);
@@ -910,6 +935,9 @@ HOOK(ssize_t, sendfile64, (int to, int from, off64_t *offset, size_t length)) {
   return done;
 }
 HOOK(FILE *, fopen64, (const char *path, const char *mode)) { FILE *file = REAL(fopen64)(path, mode); stream_opened(file, mode); return file; }
+#if __GLIBC_PREREQ(2, 26)
+PWRITEV2(pwritev64v2, off64_t)
+#endif
 #if __GLIBC_PREREQ(2, 27)
 HOOK(ssize_t, copy_file_range, (int from, off64_t *from_offset, int to, off64_t *to_offset, size_t length, unsigned int flags)) {
   if (copy_full(to, to_offset ? *to_offset : -1, from, from_offset ? *from_offset : -1, length)) return -1;
