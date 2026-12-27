@@ -9,6 +9,7 @@ const report = (findings: CheckReport["findings"], untested: CheckReport["untest
   checks: ["upgrade", "retreat", "crash"],
   findings,
   untested,
+  notes: [],
   stats: { crashPoints: 4, distinctCrashStates: 3, releaseRuns: 20, durationMs: 1500 },
 });
 

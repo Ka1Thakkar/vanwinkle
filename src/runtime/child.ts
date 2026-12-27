@@ -23,6 +23,7 @@ const job = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as ChildJob;
 const writeResult = writeFileSync.bind(null);
 const readLog = readFileSync.bind(null);
 const setTimer = setTimeout;
+const exists = existsSync.bind(null);
 const result = (value: ChildResult) => writeResult(job.resultPath, JSON.stringify(value));
 
 const { loadConfig, refusalFor } = await import("../config.ts");
@@ -75,11 +76,19 @@ try {
       killSelf();
     }
   }
+  if (job.op === "use") {
+    writeResult(job.hold!.ready, "");
+    while (!exists(job.hold!.go)) await new Promise((done) => setTimer(done, 5));
+    stage = "runtime.use";
+    await runtime.use?.(handle, release, module);
+  }
   stage = "runtime.probe";
   if (job.probe && runtime.probe) probe = plainValue(await runtime.probe(handle, release, module), "runtime.probe");
   stage = "runtime.close";
   await runtime.close(handle, release);
 } catch (error) {
+  // An app that could not write goes on, and closes the database some time later.
+  if (stage === "runtime.use") try { await runtime.close(handle, release); } catch { /* the first error is the one to report */ }
   result({ status: "error", message: `opened, then ${stage} threw: ${error instanceof Error ? error.message : String(error)}`, events: collect?.() });
   process.exit(0);
 }

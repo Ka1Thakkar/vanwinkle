@@ -10,8 +10,10 @@ export interface ChildJob {
   readonly dbPath: string;
   readonly workDir: string;
   readonly resultPath: string;
-  readonly op: "open" | "seed";
+  readonly op: "open" | "seed" | "use";
   readonly probe?: boolean;
+  /** With `use`: the file to make once the database is open, and the one to wait for before writing. */
+  readonly hold?: { readonly ready: string; readonly go: string };
   readonly crash?: CrashMode;
   /** After seeding, die by SIGKILL without closing, leaving the journal as a killed app would. */
   readonly abandon?: boolean;

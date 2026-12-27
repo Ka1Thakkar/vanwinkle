@@ -26,6 +26,7 @@ library, run through [commands](#apps-in-any-language), with the same checks.
 | `power-loss` | The same, if the power goes and writes that were not synced are lost? [Off by default.](#losing-power) |
 | `disk-full` | If the disk fills up during the upgrade, does the app notice, and can it finish once there is room? [Off by default.](#running-out-of-disk-space) |
 | `two-copies` | If two copies of the app upgrade the same database at once, does it end up as one upgrade would leave it? [Off by default.](#two-copies-at-once) |
+| `still-open` | If an old release still has the database open during the upgrade, is what it writes afterwards kept? [Off by default.](#an-old-release-that-is-still-open) |
 | `read-only` | If the app may not write to the database, does it say so, and is the data still there afterwards? [Off by default.](#read-only-databases) |
 | `sqlite-versions` | Does the upgrade work, and give the same result, on [the other SQLite versions you list](#other-sqlite-versions)? |
 
@@ -37,7 +38,8 @@ instead of passing untested. vanwinkle records one upgrade run, then reruns it
 once per point in a fresh process that kills itself (SIGKILL) at that point.
 Commands are crashed [another way](#apps-in-any-language). Both test process
 crashes; [losing power](#losing-power), [a full disk](#running-out-of-disk-space),
-[a second copy of the app](#two-copies-at-once) and
+[a second copy of the app](#two-copies-at-once),
+[an old release that is still open](#an-old-release-that-is-still-open) and
 [a read-only database](#read-only-databases) are checks of their own.
 
 An app that migrates in autocommit mode makes every statement a crash point,
@@ -278,9 +280,51 @@ that both copies run the same migration, an app that carries on with the old
 schema when it finds the database locked, and temporary files that both copies
 give the same name. Read the version again after `BEGIN IMMEDIATE` to be safe.
 
-Both copies are the target release; an old one that is still open is not
-tested. SQLite's usual locks are the only ones vanwinkle knows, not those of
+Both copies are the target release; for an old one, see the next section. SQLite's usual locks are the only ones vanwinkle knows, not those of
 other VFSes such as `unix-dotfile`.
+
+### An old release that is still open
+
+An app checks the schema version when it opens the database. A window, a
+terminal or a helper process that was open before the update never looks again,
+so refusing newer databases does not stop it from writing to one. The
+`still-open` check covers that, and is off unless you ask for it, with
+`--checks still-open` or in the config. It needs one write to try:
+
+```ts
+crash: { stillOpen: true },
+runtime: {
+  // ...
+  use: (handle) => handle.addNote("written after the update"),
+},
+```
+
+The release that made the fixture opens it and stays open while the target
+upgrades it. Then it writes, closes, and the target opens the database again.
+
+- If the old release reported that its write worked, the database has to be the
+  same as when it had written before the upgrade. Missing rows are a failure,
+  other values a warning.
+- If it reported an error, nothing else may have changed.
+- The upgrade may fail because the database is locked. If it reports no error,
+  it has to be complete.
+
+This catches an upgrade that renames a new file over the old one, after which
+the old release writes to a file nobody reads, and rows that only reach a table
+the new release copied to another one. An old release that opens a newer
+database again is what `retreat` tests.
+
+`use` runs after `seed`, so it must not need an empty database. Without it, the
+old release only stays open and closes. Values that differ each time, such as
+random ids, are found by running everything twice, and left out with a note.
+
+With commands, `use` is one program. It opens the database, prints the line
+`vanwinkle: ready` (flush it), waits for a line on stdin, then writes, closes and
+exits:
+
+```ts
+runtime: { command: { open: [...], use: ["python", "app.py", "use", "{db}"] } },
+```
 
 ### Read-only databases
 

@@ -44,6 +44,7 @@ export function formatReport(report: CheckReport, options: { readonly color?: bo
   lines.push(groups.length ? "" : report.untested.length ? paint(33, "! no failures, but some checks could not run") : paint(32, "✓ every check passed"));
   lines.push(`${fails} failures, ${warns} warnings${report.untested.length ? `, ${report.untested.length} checks not run` : ""}`);
   for (const reason of reasons(report)) lines.push(`  not run: ${reason}`);
+  for (const line of notes(report)) lines.push(`  note: ${line}`);
   return lines.join("\n");
 }
 
@@ -136,6 +137,16 @@ export function skipped(report: CheckReport, check: string, fixture: string): st
 
 const reasons = (report: CheckReport) => [...new Set(report.untested.map((entry) => entry.reason))];
 
+/** Notes on what a check left out, once each with the fixtures they are about. */
+function notes(report: CheckReport): string[] {
+  const fixtures = new Map<string, string[]>();
+  for (const { check, fixture, message } of report.notes) {
+    const key = `${check}: ${message}`;
+    fixtures.set(key, [...(fixtures.get(key) ?? []), fixture]);
+  }
+  return [...fixtures].map(([text, names]) => `${text} (${names.length === report.fixtures.length ? "every fixture" : names.join(", ")})`);
+}
+
 /** Room for the details lists: GitHub rejects a job summary over 1 MiB. */
 const SUMMARY_GROUPS = 50;
 
@@ -166,6 +177,7 @@ export function formatMarkdown(report: CheckReport, options: { readonly strict?:
     }
     lines.push("");
     if (report.untested.length) lines.push(`– not run: ${reasons(report).join("; ")}.`, "");
+    for (const line of notes(report)) lines.push(`Note: ${md(line)}.`, "");
   }
   const whole = report.checks.filter((name) => WHOLE_RUN[name]).map((name) => `${name} (${WHOLE_RUN[name]}) ${skipped(report, name, "target") ? "–" : cell(matching(name))}`);
   if (whole.length) lines.push(whole.join(" · "), "");

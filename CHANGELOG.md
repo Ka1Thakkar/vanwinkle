@@ -5,6 +5,8 @@ finds.
 
 ## Unreleased
 
+- A new check, `still-open`: an old release that has the database open during the
+  upgrade and writes to it afterwards. Off by default; it needs `runtime.use`.
 - What a command says when it fails is no longer lost behind its stack trace.
 - `expect.probe` names releases whose data later ones no longer show, on purpose.
 - A process id in the name of a leftover file is shown as `<pid>`, so the finding
