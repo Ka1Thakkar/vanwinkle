@@ -1,6 +1,6 @@
 #!/usr/bin/env -S node --no-warnings
 import "./self.ts";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -34,6 +34,7 @@ Options:
                      check: re-run each distinct failure (up to --keep-limit, default 5)
                      and keep its databases in <dir>, one directory per finding
   --keep-private     explain: keep copies of private databases too (deleted by default)
+  --version          print the version
 `;
 
 const { values, positionals } = parseArgs({
@@ -52,9 +53,15 @@ const { values, positionals } = parseArgs({
     "keep-limit": { type: "string", default: "5" },
     "keep-private": { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
+    version: { type: "boolean", short: "v", default: false },
   },
 });
 
+if (values.version) {
+  const { version } = JSON.parse(readFileSync(join(import.meta.dirname, "../package.json"), "utf8")) as { version: string };
+  process.stdout.write(`${version}\n`);
+  process.exit(0);
+}
 const configPath = resolve(values.config);
 if (!["tty", "json", "junit"].includes(values.format)) {
   process.stderr.write(`vanwinkle: unknown format ${values.format}: use tty, json or junit\n`);

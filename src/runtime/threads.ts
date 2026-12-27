@@ -6,6 +6,7 @@
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import threads, { type WorkerOptions } from "node:worker_threads";
+import { ownFile } from "../own.ts";
 import type { CrashMode } from "../crash/instrument.ts";
 import type { DeterminismOptions } from "./determinism.ts";
 
@@ -26,7 +27,7 @@ export const SETUP_KEY = "vanwinkle:setup";
 
 export function instrumentWorkers(setup: ThreadSetup): void {
   threads.setEnvironmentData(SETUP_KEY, setup as never);
-  const preload = join(import.meta.dirname, "worker.ts");
+  const preload = join(import.meta.dirname, ownFile("worker"));
   const RealWorker = threads.Worker;
   threads.Worker = class Worker extends RealWorker {
     constructor(filename: string | URL, options: WorkerOptions = {}) {
