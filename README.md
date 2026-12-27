@@ -392,6 +392,10 @@ expect: { changes: { drafts: "moved into notes in 2.0" } },          // a table,
 schema: { leftovers: { old_notes: "kept in 2.0 if it has rows" } },  // for fresh-equivalence
 ```
 
+If later releases no longer show what an old one did, `expect: { probe: { "1.0":
+"2.0 started a new list" } }` skips the comparison of `probe` output for fixtures
+of 1.0. The data in their tables is still compared.
+
 ### Apps killed with data in the WAL
 
 Phones kill apps without warning, so many users' databases have committed

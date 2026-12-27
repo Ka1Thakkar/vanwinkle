@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { trackRunning } from "../cleanup.ts";
 import type { Command, CommandRuntime, LoadedConfig, Release } from "../config.ts";
 import { Scratch } from "../files.ts";
@@ -73,7 +73,10 @@ export async function runCommands(run: CommandRun): Promise<ChildOutcome> {
 
   const opened = await step(open, workDir, run.record);
   let lingering = opened.lingering;
-  const outcome = (result: ChildOutcome["result"], from: Execution): ChildOutcome => ({ result, signal: from.signal, stderr: from.stderr });
+  // The work directory has a random name, and the same failure should read the same on every run.
+  const outcome = (result: ChildOutcome["result"], from: Execution): ChildOutcome => ({
+    result: "message" in result ? { ...result, message: result.message.replaceAll(basename(workDir), "<directory>") } : result, signal: from.signal, stderr: from.stderr, pid: from.pid,
+  });
   if (opened.timedOut || opened.signal || opened.code !== 0) {
     return outcome(refused(opened, release.refusal ?? loaded.config.refusal)
       ? { status: "refused", message: output(opened) }
@@ -125,7 +128,32 @@ function refused(run: Execution, pattern: RegExp | undefined): boolean {
 /** The end of what a failed command printed: stderr, or stdout when that is empty. */
 function output(run: Execution): string {
   const text = run.stderr.trim() || run.stdout.trim();
-  return text.split("\n").slice(-5).join(" | ").slice(-1_000);
+  const lines = text.split("\n");
+  const said = withoutTraces(lines);
+  return (said.length ? said : lines).slice(-5).join(" | ").slice(-1_000);
+}
+
+/** Leaves out Node and Python stack traces, with the source lines they quote, so that what the error says is left. */
+function withoutTraces(lines: readonly string[]): string[] {
+  const kept: string[] = [];
+  let inside: "frame" | "properties" | undefined;
+  for (const line of lines) {
+    if (inside === "properties") { // what Node prints of an error's fields, in braces after its stack
+      if (/^\}/.test(line)) inside = undefined;
+      continue;
+    }
+    if (/^\s+at .*\{$/.test(line)) { inside = "properties"; continue; }
+    if (/^\s+at /.test(line) || /^Traceback \(most recent call last\):$/.test(line) || /^Node\.js v\d/.test(line)) continue;
+    if (/^\s+File ".*", line \d+/.test(line)) { inside = "frame"; continue; }
+    if (inside === "frame" && /^\s/.test(line)) continue;
+    inside = undefined;
+    if (/^\s*\^+\s*$/.test(line)) { // under the line that threw, which comes after its place
+      if (/:\d+$/.test(kept.at(-2) ?? "")) kept.length -= 2;
+      continue;
+    }
+    if (line.trim()) kept.push(line);
+  }
+  return kept;
 }
 
 function describeFailure(run: Execution, timeoutMs: number): string {
@@ -134,6 +162,7 @@ function describeFailure(run: Execution, timeoutMs: number): string {
 }
 
 export interface Execution {
+  readonly pid?: number;
   readonly code: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly stdout: string;
@@ -179,7 +208,7 @@ export async function execute(argv: readonly string[], cwd: string, env: NodeJS.
       child.stderr.destroy();
     }
     if (size > MAX_PROBE) throw new Error(`${argv[0]} printed more than ${MAX_PROBE / 1024 / 1024} MB`);
-    return { code, signal, stdout: Buffer.concat(stdout).toString("utf8"), stderr, timedOut, lingering };
+    return { pid: group, code, signal, stdout: Buffer.concat(stdout).toString("utf8"), stderr, timedOut, lingering };
   } finally {
     clearTimeout(timer);
     untrack();

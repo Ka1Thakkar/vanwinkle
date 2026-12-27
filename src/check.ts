@@ -119,6 +119,8 @@ interface Context {
   /** Files that belong to the database, by name. */
   readonly sidecars: readonly string[];
   readonly untested: Untested[];
+  /** Processes that opened a database, whose ids may be in the names of files they left. */
+  readonly processes: Set<string>;
   /** Other versions of SQLite, for the sqlite-versions check. */
   engines: readonly Engine[];
   /** Records what releases write, for the power-loss, disk-full and two-copies checks, and with commands for the crash check. Undefined when neither needs it. */
@@ -164,6 +166,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     only: options.only,
     sidecars: [...new Set([...(loaded.config.sidecars ?? []), ...(loaded.config.captured ?? []).flatMap((entry) => Object.keys(entry.sidecars ?? {}))])],
     untested: [],
+    processes: new Set(),
     stats: { crashPoints: 0, distinctCrashStates: 0, releaseRuns: 0 },
   };
   for (const problem of await verifyFixtures({ configPath: loaded.path, fixturesDir: directory })) {
@@ -242,7 +245,9 @@ function releaseById(loaded: LoadedConfig, id: string): Release {
 
 async function open(context: Context, release: Release, directory: string, options: RunOptions = {}): Promise<ChildOutcome> {
   context.stats.releaseRuns++;
-  return runRelease(context.loaded, release, directory, options);
+  const outcome = await runRelease(context.loaded, release, directory, options);
+  if (outcome.pid !== undefined) context.processes.add(String(outcome.pid));
+  return outcome;
 }
 
 /**
@@ -296,22 +301,24 @@ function fileChanges(context: Context, expected: string, actual: string): { adde
  * private subjects every name that is not from the config becomes a digest.
  */
 function fileNames(context: Context, names: readonly string[], hidden: boolean): string {
-  return (hidden ? names.map((name) => hideFile(context, name)) : names).join(", ");
+  return names.map((name) => hidden ? hideFile(context, name) : withoutPid(context, name)).join(", ");
 }
+
+/** A process id in a file name, which would make the same finding read differently on every run. */
+const withoutPid = (context: Context, name: string) => name.replace(/\d+/g, (number) => (context.processes.has(number) ? "<pid>" : number));
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 8);
 
 function hideFile(context: Context, path: string): string {
   const known = new Set([context.loaded.database, ...["-wal", "-shm", "-journal"].map((suffix) => context.loaded.database + suffix), ...context.sidecars, "(outside)", "(descriptor)", ""]);
-  return path.split("/").map((part) => (known.has(part) ? part : `<file ${digest(stableLabel(part))}>`)).join("/");
+  return path.split("/").map((part) => (known.has(part) ? part : `<file ${digest(stableLabel(withoutPid(context, part)))}>`)).join("/");
 }
 
 /** A crash point's label, without file names and quoted literals for private subjects. */
 function pointLabel(context: Context, point: CrashEvent, hidden: boolean): string {
-  if (!hidden) return point.label;
   let label = point.label;
-  for (const file of [...(point.files ?? [])].sort((a, b) => b.length - a.length)) label = label.replaceAll(file, () => hideFile(context, file));
-  return redactPrivate(label);
+  for (const file of [...(point.files ?? [])].sort((a, b) => b.length - a.length)) label = label.replaceAll(file, () => fileNames(context, [file], hidden));
+  return hidden ? redactPrivate(label) : label;
 }
 
 const volatile = (context: Context) => context.loaded.expect.volatile;
@@ -382,7 +389,8 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
       fail("preservation", difference);
     }
     const { runtime } = loaded.config;
-    if (isCommandRuntime(runtime) ? runtime.command.probe : runtime.probe) {
+    const hiddenSince = loaded.config.expect?.probe ?? {};
+    if (!(fixtureRelease.id in hiddenSince) && (isCommandRuntime(runtime) ? runtime.command.probe : runtime.probe)) {
       const original = await open(context, fixtureRelease, context.scratch.copy(base, "probe"), { probe: true });
       if (original.result.status !== "ok") fail("preservation", `${fixtureRelease.id} could not read its own fixture: ${why(original)}`);
       else {

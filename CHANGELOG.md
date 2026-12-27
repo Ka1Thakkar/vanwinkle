@@ -3,6 +3,13 @@
 Until 1.0, a minor version may change the config, the reports or what a check
 finds.
 
+## Unreleased
+
+- What a command says when it fails is no longer lost behind its stack trace.
+- `expect.probe` names releases whose data later ones no longer show, on purpose.
+- A process id in the name of a leftover file is shown as `<pid>`, so the finding
+  reads the same on every run.
+
 ## 0.2.0
 
 What running it on apps it was not built around turned up.

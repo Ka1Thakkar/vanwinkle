@@ -20,6 +20,10 @@ if found > supported and bug != "opens-newer":
     print("this file is newer than the app", file=sys.stderr)
     sys.exit(int(os.environ.get("REFUSE_WITH", "64")))
 if found < supported:
+    if os.environ.get("PIDFILE"):
+        temporary = "%s.%d.tmp-1" % (path, os.getpid())
+        open(temporary, "w").close()
+        os.remove(temporary)
     if found >= 1 and bug == "hang":
         subprocess.Popen(["sleep", "600"])
         time.sleep(600)
@@ -102,6 +106,45 @@ describe("the command runtime", () => {
     // Said once, not as every difference between the two schemas.
     const crashed = opened.findings.filter((f) => f.check === "crash").map((f) => f.message);
     assert.deepEqual([...new Set(crashed)], ["r1 opened the crashed database without refusing, though its schema is already newer"], show(opened));
+  });
+
+  it("shows what an error says, not its stack trace", async () => {
+    const failure = async (open: string) => {
+      const error = await captureFixtures({ configPath: write({ command: `open: ${open},` }) }).then(() => assert.fail("it did not fail"), (reason: Error) => reason);
+      return error.message;
+    };
+    const python = await failure(`["python3", "-c", "import sqlite3\\ndef a(): sqlite3.connect(':memory:').execute('SELECT * FROM missing')\\ndef b(): a()\\nb()"]`);
+    assert.match(python, /exit code 1: sqlite3\.OperationalError: no such table: missing$/m);
+    // Uncaught, with the line that threw above it, and caught and logged with more output after it.
+    const thrown = `const e = Object.assign(new Error("duplicate column name"), { code: "SQLITE_ERROR" });`;
+    assert.match(await failure(`[${JSON.stringify(process.execPath)}, "-e", ${JSON.stringify(`${thrown} throw e;`)}]`), /exit code 1: Error: duplicate column name$/m);
+    assert.match(await failure(`[${JSON.stringify(process.execPath)}, "-e", ${JSON.stringify(`${thrown} console.error(e); console.error("could not load"); process.exit(1);`)}]`),
+      /exit code 1: Error: duplicate column name \| could not load$/m);
+  });
+
+  it("does not show the random name of the directory it works in", async () => {
+    const configPath = write({ command: `open: ["python3", "-c", "import sys; sys.exit('cannot open ' + sys.argv[1])", "{db}"],` });
+    await assert.rejects(captureFixtures({ configPath }), /cannot open \S*\/<directory>\/notes\.sqlite/);
+  });
+
+  it("skips the probe comparison only for releases named in expect.probe", async () => {
+    const env = { BUG: "rounds" };
+    const skipped = await run({ env, config: `expect: { probe: { r1: "shown elsewhere" } },` }, { checks: ["preservation"] });
+    assert.deepEqual(messages(skipped), [], show(skipped));
+    const lost = await run({ env: { BUG: "loses" }, config: `expect: { probe: { r1: "shown elsewhere" } },` }, { checks: ["preservation"] });
+    assert.deepEqual(messages(lost), ["notes: 2 rows → 1"], show(lost));
+    await assert.rejects(loadConfig(write({ config: `expect: { probe: { r9: "?" } },` })), /expect\.probe names r9, which is not in releases/);
+  });
+
+  it("does not put process ids in findings", async () => {
+    const env = { PIDFILE: "1" };
+    const report = await run({ env }, { checks: ["crash"] });
+    const left = report.findings.filter(({ message }) => message.startsWith("files left behind"));
+    assert.ok(left.length, show(report));
+    for (const { message, point } of left) {
+      assert.match(message, /: notes\.sqlite\.<pid>\.tmp-1$/);
+      assert.doesNotMatch(point!.label, /\.\d+\.tmp/);
+    }
   });
 
   it("compares integers past 2^53 in probe output exactly", async () => {

@@ -181,6 +181,12 @@ export interface Config {
     readonly volatile?: readonly string[];
     /** Intended data changes during an upgrade: `table`, `table.column` or a sidecar's name, mapped to a reason. */
     readonly changes?: Readonly<Record<string, string>>;
+    /**
+     * Releases whose probe output later ones no longer show, on purpose, by
+     * release id and mapped to a reason. The data in their fixtures' tables is
+     * still compared.
+     */
+    readonly probe?: Readonly<Record<string, string>>;
   };
   readonly normalizeProbe?: (output: unknown, release: Release) => unknown;
   /**
@@ -288,6 +294,7 @@ export async function loadConfig(path: string): Promise<LoadedConfig> {
     }
     previous = release.schemaVersion;
   }
+  for (const id of Object.keys(config.expect?.probe ?? {})) if (!ids.has(id)) throw new Error(`expect.probe names ${id}, which is not in releases`);
   const whole = (name: string, value: number | undefined, least: number) => {
     if (value !== undefined && (!Number.isSafeInteger(value) || value < least)) throw new Error(`${name} must be a whole number of at least ${least}, got ${value}`);
   };
