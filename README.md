@@ -57,11 +57,17 @@ upgrade; after 5 seconds it is cut off with a warning.
 
 ## Install
 
+vanwinkle is not on npm yet. In CI, use the [GitHub Action](#github-action),
+which needs no install. To run it yourself, clone it next to your app:
+
 ```sh
-npm install --save-dev vanwinkle
+git clone --branch v0.1.0 https://github.com/Ka1Thakkar/vanwinkle.git
+cd vanwinkle && npm ci --omit=dev
 ```
 
-It needs Node 24 or later. The [GitHub Action](#github-action) needs no install.
+Then, in your app, write `node ../vanwinkle/src/cli.ts` where this README says
+`vanwinkle`. A config can import `vanwinkle` without installing it. It needs
+Node 24 or later.
 
 ## Usage
 
@@ -504,9 +510,8 @@ npm install
 npm run check    # typecheck + tests
 ```
 
-vanwinkle runs from its TypeScript sources here and in the GitHub Action. The npm
-package has them compiled (`npm run build`), because Node does not run TypeScript
-from `node_modules`.
+vanwinkle runs from its TypeScript sources. `npm pack` makes a package with them
+compiled, because Node does not run TypeScript from `node_modules`.
 
 The tests drive a small synthetic notes app (`test/subject/app.mjs`) with one
 switchable bug per check, and a TypeScript workspace version of it committed
