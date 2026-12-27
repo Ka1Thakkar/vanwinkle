@@ -38,6 +38,7 @@ const node = (code: string) => [process.execPath, "-e", `const fs = require("fs"
 describe("the write recorder", () => {
   const programs: Record<string, readonly string[]> = {
     "whole files, appends and modes": python("open('n','w').write('x'*100000)\nopen('a','ab').write(b'zz'); os.rename('a','b'); os.chmod('b', 0o400)"),
+    "writes in several pieces": python("f = os.open('a', os.O_RDWR); os.writev(f, [b'x', b'yz']); os.pwritev(f, [b'1', b'23'], 9)\nif hasattr(os, 'RWF_APPEND'): os.pwritev(f, [b'end'], 0, os.RWF_APPEND)"),
     "copies and deleted trees": python("shutil.copy2('a','c'); shutil.copytree('d','e'); shutil.rmtree('d')"),
     "hard and symbolic links": python("os.link('a','h'); open('h','r+b').write(b'QQ'); os.symlink('a','s'); os.symlink(os.path.abspath('a'),'t'); open('t','ab').write(b'!')"),
     "temporary file, then replace": python("f = tempfile.NamedTemporaryFile(dir='.', delete=False); f.write(b'new'); f.close(); os.replace(f.name, 'a')"),

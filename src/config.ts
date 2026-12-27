@@ -221,6 +221,11 @@ export interface Config {
      * goes, and writes that were not synced are lost. Off by default.
      */
     readonly powerLoss?: boolean;
+    /**
+     * Run the `disk-full` check with the others: what is left when the disk
+     * fills up during the upgrade. Off by default.
+     */
+    readonly diskFull?: boolean;
   };
 }
 

@@ -1,6 +1,6 @@
 import {
   chmodSync, closeSync, copyFileSync, existsSync, fstatSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync,
-  readFileSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, writeSync,
+  readFileSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -18,6 +18,8 @@ import { stableLabel, type CrashEvent } from "./instrument.ts";
 export interface Recording {
   readonly library: string;
   readonly trace: string;
+  /** Also record the writes that need more room on the disk, and let only this many succeed. */
+  readonly room?: number;
 }
 
 const SOURCE = join(import.meta.dirname, "../../native/recorder.c");
@@ -46,8 +48,13 @@ export function recordingEnvironment(recording: Recording, workDir: string, env:
     if (UNLOADABLE.test(library)) throw new Unrecorded(`the recorder cannot be loaded from a path with a space or a colon, and both the cache and ${tmpdir()} have one`);
     copyFileSync(recording.library, library);
   }
+  const room = `${recording.trace}.room`;
+  if (recording.room !== undefined) {
+    writeFileSync(room, new BigUint64Array([Number.isFinite(recording.room) ? BigInt(recording.room) : 2n ** 64n - 1n, 0n]));
+  }
   return {
     ...env,
+    ...(recording.room === undefined ? {} : { VANWINKLE_RECORD_ROOM: realpathSync(room) }),
     [preload]: [library, ...(env[preload] ? [env[preload]] : [])].join(":"),
     VANWINKLE_RECORD_ROOT: realpathSync(workDir),
     VANWINKLE_RECORD_TRACE: realpathSync(recording.trace),
@@ -59,7 +66,9 @@ export interface Change {
   /**
    * C created, T size set, W data written, P whole file replaced, M mode,
    * R renamed, E two names exchanged, L hard link, S symbolic link,
-   * U removed, D directory made, F file or directory synced, A all synced.
+   * U removed, D directory made, F file or directory synced, A all synced,
+   * N about to write past the end of a file (`mode` counts these, and
+   * `second` is how many bytes).
    */
   readonly op: string;
   readonly mode: number;
@@ -86,7 +95,7 @@ function readFully(fd: number, buffer: Buffer, position: number): boolean {
   return true;
 }
 
-function readTrace(fd: number): Change[] {
+export function readTrace(fd: number): Change[] {
   const { size } = fstatSync(fd);
   const changes: Change[] = [];
   const header = Buffer.alloc(HEADER);
@@ -126,6 +135,8 @@ export class Replay {
   /** Where the recorded run had its files. */
   readonly recorded: string;
   readonly #changes: readonly Change[];
+  /** The writes that needed more room on the disk, if they were recorded: where it can fill up. */
+  readonly growth: readonly CrashEvent[];
   /** For each event, how many changes come before the crash. */
   readonly #ends: readonly number[] = [];
   readonly #fd: number;
@@ -148,7 +159,8 @@ export class Replay {
         rmSync(join(directory, `${database}-shm`), { force: true });
         return directory;
       };
-      const recording = readTrace(this.#fd).filter((change) => !change.path.endsWith("-shm"));
+      const trace = readTrace(this.#fd);
+      const recording = trace.filter((change) => change.op !== "N" && !change.path.endsWith("-shm"));
       const syncs = (change: Change) => change.op === "F" || change.op === "A";
       this.#changes = recording.filter((change) => !syncs(change));
       const whole = begin();
@@ -165,6 +177,7 @@ export class Replay {
       this.#ends = ends;
       this.changes = recording.filter((change) => syncs(change) || effective.has(change));
       this.events = this.#describe();
+      this.growth = this.#describeGrowth(trace);
       this.#root = begin();
     } catch (error) {
       this.close();
@@ -205,6 +218,24 @@ export class Replay {
         files: [change.path, ...(two ? [change.second] : [])].map(stableLabel),
       };
     });
+  }
+
+  /**
+   * The first write that needs room in a run of writes to one file is always
+   * a point, and so is the first of each transaction in the WAL. The others
+   * are sampled.
+   */
+  #describeGrowth(trace: readonly Change[]): CrashEvent[] {
+    const commits = new Set([...this.#walCommits()].map((index) => this.#changes[index]!));
+    const events: CrashEvent[] = [];
+    let running: string | undefined;
+    for (const change of trace) {
+      if (change.op === "N") {
+        events.push(growthEvent(change, running === change.path));
+        running = change.path;
+      } else if (change.op !== "W" || change.path !== running || commits.has(change)) running = undefined;
+    }
+    return events.sort((a, b) => a.index - b.index);
   }
 
   /** Changes that complete a transaction in a WAL: the page after a frame header that says how large the database is after commit. */
@@ -314,6 +345,27 @@ export class Replay {
     if (!stat.isFile() || stat.size !== change.length || (stat.mode & 0o400) === 0) return false;
     const data = Buffer.alloc(change.length);
     return readFully(this.#fd, data, change.at) && data.equals(readFileSync(path));
+  }
+}
+
+function growthEvent(change: Change, inTransaction: boolean): CrashEvent {
+  return {
+    index: change.mode,
+    kind: "write",
+    label: stableLabel(`no room for writing ${change.second} bytes at ${change.offset} to ${change.path}`),
+    inTransaction,
+    files: [stableLabel(change.path)],
+  };
+}
+
+/** The write that a run with room for `room` of them was refused first, if it got that far. */
+export function firstRefused(trace: string, room: number): CrashEvent | undefined {
+  const fd = openSync(trace, "r");
+  try {
+    const change = readTrace(fd).find(({ op, mode }) => op === "N" && mode === room);
+    return change && growthEvent(change, false);
+  } finally {
+    closeSync(fd);
   }
 }
 
