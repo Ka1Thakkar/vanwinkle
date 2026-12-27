@@ -82,12 +82,14 @@ export function schemaVersionIn(text: string, pattern: RegExp = DEFAULT_PATTERN)
 }
 
 export function discoverReleases(discover: DiscoverConfig, configDirectory: string, migrations?: MigrationFormat): DiscoveryResult {
+  if (migrations && !migrations.folder !== !migrations.describe) throw new Error("migrations needs both folder and describe for releases discover, or neither");
+  const describe = migrations?.describe?.bind(migrations);
   const path = migrations?.folder ?? discover.file;
-  if (!path) throw new Error("discover needs file, or migrations in the config");
+  if (!path) throw new Error("discover needs file, or migrations with folder and describe in the config");
   /** The schema version at a commit, and text that changes when its migrations do. */
   const read = (repo: string, commit: string): { version?: number; text?: string } => {
-    if (migrations) {
-      const found = migrations.describe(showFolder(repo, commit, path));
+    if (describe) {
+      const found = describe(showFolder(repo, commit, path));
       return { version: found?.version, text: found?.fingerprint };
     }
     const text = showFile(repo, commit, path);

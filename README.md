@@ -373,7 +373,14 @@ With `better-sqlite3` or `libsql`, which vanwinkle cannot stop partway from
 inside, use the command runtime.
 
 For other tools that keep a migrations table, write a `MigrationFormat`:
-a query for the schema version, the table's name, and how to read the folder.
+a query for the schema version and the table's name:
+
+```ts
+migrations: { name: "our own", table: "migrations", version: "SELECT count(*) FROM migrations" },
+```
+
+For `releases discover`, add `folder` and `describe`, which say where the
+migrations are and how to read them.
 
 ### Differences you intend
 

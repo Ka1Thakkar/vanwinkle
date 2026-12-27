@@ -20,11 +20,12 @@ export interface MigrationFormat {
   readonly table: string;
   /** Columns of it that differ between runs, like `expect.volatile`. */
   readonly volatile?: readonly string[];
-  /** The folder that holds the migrations, relative to the repository root. `releases discover` follows its history. */
-  readonly folder: string;
+  /** The folder that holds the migrations, relative to the repository root. Only `releases discover` needs it, to follow its history. */
+  readonly folder?: string;
   /**
    * The schema version a folder defines, and a fingerprint that changes when
    * any migration's contents do. Undefined when it holds no migrations.
+   * Goes with `folder`.
    */
-  describe(tree: MigrationTree): { readonly version: number; readonly fingerprint: string } | undefined;
+  describe?(tree: MigrationTree): { readonly version: number; readonly fingerprint: string } | undefined;
 }

@@ -840,6 +840,9 @@ async function checkInterruptions(
   const retreatBaseline = context.scratch.copy(base, "retreat-baseline");
   const baselineOutcome = await open(context, fixtureRelease, retreatBaseline);
   const baselineState = baselineOutcome.result.status === "ok" ? stateOr(context, retreatBaseline, () => undefined) : undefined;
+  // Other files may be named after the process, or say how long a path is. What happens to the database must match exactly.
+  const main = ["", "-journal", "-wal"].map((suffix) => `/${loaded.database}${suffix}`);
+  const steady = (label: string) => label.split(/[\s,]+/).some((word) => main.includes(word)) ? label : label.replace(/\d+/g, "0");
   const seen = new Set<string>();
   let reached = 0;
 
@@ -851,7 +854,7 @@ async function checkInterruptions(
     const crashed = stopped.directory;
     reached++;
     context.stats.crashPoints++;
-    if (stopped.event && stopped.event.label !== point.label) {
+    if (stopped.event && steady(stopped.event.label) !== steady(point.label)) {
       add("warn", `crash point drifted: recorded "${shownLabel(point)}", ${check === "disk-full" ? "ran out of room at" : "killed at"} "${shownLabel(stopped.event)}"`, point);
     }
     if (stopped.outcome?.result.status === "ok") {

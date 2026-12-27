@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { spawn, spawnSync } from "node:child_process";
 import { after, describe, it } from "node:test";
 import { releasePath, trackedDirectory } from "../src/cleanup.ts";
-import { captureFixtures, check, formatJUnit, formatReport, type CheckReport } from "../src/index.ts";
+import { captureFixtures, check, discoverReleases, formatJUnit, formatReport, type CheckReport } from "../src/index.ts";
 import { mapLimit } from "../src/runtime/node.ts";
 import { app, cleanUp, HEAD, messages, run, show, write } from "./subject/tiny.ts";
 
@@ -14,6 +14,39 @@ after(cleanUp);
 const cli = join(import.meta.dirname, "../src/cli.ts");
 const fails = (report: CheckReport, pattern: RegExp) => assert.ok(messages(report).some((m) => pattern.test(m)), `${pattern}\n${show(report)}`);
 const clean = (report: CheckReport) => assert.deepEqual(messages(report), [], show(report));
+
+describe("what differs between runs", { concurrency: 2 }, () => {
+  const drifted = (report: CheckReport) => messages(report, "warn").filter((m) => m.startsWith("crash point drifted"));
+
+  it("does not warn about a process id in another file's name", async () => {
+    const report = await run(app('const t = `${p}.${process.pid}.tmp`; fs.writeFileSync(t, "x"); fs.rmSync(t); good(db, v);'), { checks: ["crash"] });
+    clean(report);
+    assert.deepEqual(drifted(report), []);
+  });
+
+  it("warns when it is another file", async () => {
+    const report = await run(app('const t = join(dirname(p), "abcdefghij"[Math.floor(Math.random() * 10)]); fs.writeFileSync(t, "x"); fs.rmSync(t); good(db, v);'), { checks: ["crash"] });
+    assert.ok(drifted(report).length > 0, show(report));
+  });
+});
+
+describe("a migrations table of the app's own", () => {
+  it("needs no folder unless releases are discovered", async () => {
+    const extra = `migrations: { name: "ours", table: "done", version: "SELECT count(*) FROM done" }, releases: base.releases.map((release) => ({ ...release, opensNewer: true })),`;
+    const module = `${HEAD} export function open(p, v) { const db = new DatabaseSync(p); db.exec("BEGIN; CREATE TABLE IF NOT EXISTS done (id INTEGER)");
+      const c = db.prepare("SELECT count(*) AS n FROM done").get().n; if (c < 1) db.exec(m1 + "INSERT INTO done VALUES (1)"); if (c < 2 && v >= 2) db.exec(m2 + "INSERT INTO done VALUES (2)"); db.exec("COMMIT"); return wrap(db); }`;
+    const report = await run(module, { extra });
+    assert.deepEqual(report.findings, [], show(report));
+    const directory = mkdtempSync(join(tmpdir(), "vanwinkle-discover-"));
+    try {
+      const format = { name: "ours", table: "done", version: "SELECT count(*) FROM done" };
+      assert.throws(() => discoverReleases({ sources: [{ repo: ".", ref: "main" }] }, directory, format), /discover needs file, or migrations with folder and describe/);
+      assert.throws(() => discoverReleases({ sources: [{ repo: ".", ref: "main" }] }, directory, { ...format, folder: "m" }), /needs both folder and describe/);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("a table an upgrade leaves behind", { concurrency: 4 }, () => {
   // The upgrade moves the notes to a new table and keeps the old one if it had rows; `extra` leaves another by mistake.
