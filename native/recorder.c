@@ -10,7 +10,9 @@
  * can leave behind.
  *
  * With VANWINKLE_RECORD_ROOM it also counts the writes that need more room on
- * the disk, and from a given one on refuses them, as a full disk does.
+ * the disk, and from a given one on refuses them, as a full disk does. With
+ * VANWINKLE_RECORD_GATE it counts the moments where another process matters
+ * (SQLite's locks, and changes to names), and waits at a given one.
  *
  * A record is written with one append, after the call and before it returns.
  * So changes ordered by a lock, a pipe or a thread join are in the trace in
@@ -92,6 +94,8 @@ static dev_t trace_device;
 static ino_t trace_inode;
 /* Shared by every process of the run: how many writes that need room succeed, and how many there were. */
 static struct room { uint64_t limit, count; } *room;
+/* Shared too: the moment to wait at, how many there were, whether it was reached, and whether to go on. */
+static struct gate { uint64_t at, count, reached, resume; } *gate;
 static int configured; /* 0: not looked yet, 1: recording, -1: off */
 
 static void open_trace(void) {
@@ -105,6 +109,15 @@ static void open_trace(void) {
   trace = fd;
 }
 
+static void *shared(const char *variable, size_t size) {
+  const char *path = getenv(variable);
+  int fd = path ? REAL(open)(path, O_RDWR | O_CLOEXEC) : -1;
+  if (fd < 0) return NULL;
+  void *mapped = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  return mapped == MAP_FAILED ? NULL : mapped;
+}
+
 static int recording(void) {
   if (configured) return configured > 0;
   const char *directory = getenv("VANWINKLE_RECORD_ROOT");
@@ -114,13 +127,8 @@ static int recording(void) {
   strcpy(trace_path, file);
   root_length = strlen(root);
   open_trace();
-  const char *shared = getenv("VANWINKLE_RECORD_ROOM");
-  int fd = shared ? REAL(open)(shared, O_RDWR | O_CLOEXEC) : -1;
-  if (fd >= 0) {
-    void *mapped = mmap(NULL, sizeof *room, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (mapped != MAP_FAILED) room = mapped;
-    close(fd);
-  }
+  room = shared("VANWINKLE_RECORD_ROOM", sizeof *room);
+  gate = shared("VANWINKLE_RECORD_GATE", sizeof *gate);
   configured = 1;
   return 1;
 }
@@ -131,6 +139,8 @@ __attribute__((constructor)) static void start(void) { int saved = errno; record
 static const char *inside(const char *path) {
   return strncmp(path, root, root_length) == 0 && path[root_length] == '/' ? path + root_length : NULL;
 }
+
+static void meet(const char *path, const char *what);
 
 static void emit_as(uint32_t durable, char op, const char *path, const char *second, uint32_t mode, int64_t offset, const struct iovec *data, int count, size_t length) {
   /* A program may have closed our descriptor and got its number for a file of its own. */
@@ -160,9 +170,24 @@ static void emit_as(uint32_t durable, char op, const char *path, const char *sec
     (void)ignored;
   }
   if (parts != small) free(parts);
+  if (gate && strchr("CDELPRSU", op)) meet(path, (const char[]){ op, 0 });
 }
 
 #define emit(...) emit_as(0, __VA_ARGS__)
+
+/*
+ * G: a moment where another process can come in between. Its place in the
+ * count is the mode. The second name is the change it comes after, or for a
+ * lock what is about to happen.
+ */
+static void meet(const char *path, const char *what) {
+  uint64_t place = __atomic_fetch_add(&gate->count, 1, __ATOMIC_SEQ_CST);
+  emit('G', path, what, (uint32_t)place, 0, NULL, 0, 0);
+  if (place != gate->at) return;
+  __atomic_store_n(&gate->reached, 1, __ATOMIC_SEQ_CST);
+  /* At most ten minutes, in case nobody is left to say so. */
+  for (int i = 0; i < 300000 && !__atomic_load_n(&gate->resume, __ATOMIC_SEQ_CST); i++) usleep(2000);
+}
 
 static int name_of(int fd, char *buffer) {
 #ifdef __APPLE__
@@ -419,6 +444,35 @@ static void synced(int fd) {
   errno = saved;
 }
 
+/*
+ * SQLite locks bytes of the database, and in WAL mode of its -shm file
+ * (os_unix.c and wal.c). The rest of its locks add no moment of their own.
+ */
+static void locking(int fd, int command, const struct flock *lock) {
+  if (command != F_SETLK && command != F_SETLKW
+#ifdef F_OFD_SETLK
+      && command != F_OFD_SETLK && command != F_OFD_SETLKW
+#endif
+  ) return;
+  if (!recording() || !gate || lock->l_whence != SEEK_SET) return;
+  int saved = errno;
+  char buffer[PATH_MAX];
+  struct stat st;
+  const char *relative = descriptor_path(fd, buffer, &st), *what = NULL;
+  if (relative) {
+    size_t length = strlen(relative);
+    if (length > 4 && strcmp(relative + length - 4, "-shm") == 0) {
+      if (lock->l_start == 120) what = lock->l_type == F_WRLCK ? "write" : lock->l_type == F_UNLCK ? "hold" : NULL;
+      else if (lock->l_start > 122 && lock->l_start < 128 && lock->l_type == F_RDLCK) what = "read";
+    } else if (lock->l_start == 0x40000001 && lock->l_type == F_WRLCK) what = "write";
+    /* The first step to a read lock. Waiting after it would keep every writer out. */
+    else if (lock->l_start == 0x40000000 && lock->l_type == F_RDLCK) what = "read";
+    else if (lock->l_start == 0x40000002 && lock->l_len == 510 && lock->l_type == F_WRLCK) what = "hold";
+  }
+  if (what) meet(relative, what);
+  errno = saved;
+}
+
 /* ---- calls both systems have ---- */
 
 #ifdef O_TMPFILE
@@ -655,6 +709,7 @@ HOOK(int, fcntl, (int fd, int command, ...)) {
   va_start(list, command);
   void *argument = va_arg(list, void *);
   va_end(list);
+  locking(fd, command, argument);
   int result = fcntl(fd, command, argument);
   if (result != -1 && (command == F_FULLFSYNC || command == F_BARRIERFSYNC)) synced(fd);
   return result;
@@ -803,6 +858,14 @@ HOOK(int, ioctl, (int fd, ioctl_request request, ...)) {
   if (result == 0 && ((unsigned int)request == FICLONE || (unsigned int)request == FICLONERANGE) && recording()) put_descriptor(fd, 1);
   return result;
 }
+HOOK(int, fcntl, (int fd, int command, ...)) {
+  va_list list;
+  va_start(list, command);
+  void *argument = va_arg(list, void *);
+  va_end(list);
+  locking(fd, command, argument);
+  return REAL(fcntl)(fd, command, argument);
+}
 /* A: everything is on disk. */
 static void all_synced(void) {
   if (!recording()) return;
@@ -947,6 +1010,15 @@ HOOK(ssize_t, copy_file_range, (int from, off64_t *from_offset, int to, off64_t 
 }
 #endif
 #if __GLIBC_PREREQ(2, 28)
+/* struct flock64 is struct flock on 64-bit systems. */
+HOOK(int, fcntl64, (int fd, int command, ...)) {
+  va_list list;
+  va_start(list, command);
+  void *argument = va_arg(list, void *);
+  va_end(list);
+  if (sizeof(off_t) == 8) locking(fd, command, argument);
+  return REAL(fcntl64)(fd, command, argument);
+}
 HOOK(int, renameat2, (int from_dir, const char *from, int to_dir, const char *to, unsigned int flags)) {
   int result = REAL(renameat2)(from_dir, from, to_dir, to, flags);
   if (result == 0) moved(from_dir, from, to_dir, to, (flags & RENAME_EXCHANGE) != 0);

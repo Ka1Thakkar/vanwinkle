@@ -25,6 +25,7 @@ library, run through [commands](#apps-in-any-language), with the same checks.
 | `crash` | If the upgrade is killed at any point, can the target finish it, and can the old release still open the file safely? |
 | `power-loss` | The same, if the power goes and writes that were not synced are lost? [Off by default.](#losing-power) |
 | `disk-full` | If the disk fills up during the upgrade, does the app notice, and can it finish once there is room? [Off by default.](#running-out-of-disk-space) |
+| `two-copies` | If two copies of the app upgrade the same database at once, does it end up as one upgrade would leave it? [Off by default.](#two-copies-at-once) |
 | `sqlite-versions` | Does the upgrade work, and give the same result, on [the other SQLite versions you list](#other-sqlite-versions)? |
 
 With the Node runtime, crash points are every SQL action outside a transaction, every write the app
@@ -34,8 +35,8 @@ database and no write was seen (another process did it, say), the check fails
 instead of passing untested. vanwinkle records one upgrade run, then reruns it
 once per point in a fresh process that kills itself (SIGKILL) at that point.
 Commands are crashed [another way](#apps-in-any-language). Both test process
-crashes; [losing power](#losing-power) and [a full disk](#running-out-of-disk-space) are
-checks of their own.
+crashes; [losing power](#losing-power), [a full disk](#running-out-of-disk-space)
+and [a second copy of the app](#two-copies-at-once) are checks of their own.
 
 An app that migrates in autocommit mode makes every statement a crash point,
 which can mean thousands of runs. `crash: { maxPoints: 40 }` caps the points
@@ -230,6 +231,39 @@ always work, and deleting files does not make room again. Files outside the
 database's directory, such as SQLite's temporary files, are not limited. On
 Linux, what a C program writes through `stdio` is only refused when it is
 flushed or closed.
+
+### Two copies at once
+
+A second window, a widget or a background sync can open the database while the
+first is still upgrading it. The `two-copies` check covers that, and is off
+unless you ask for it, with `--checks two-copies` or in the config:
+
+```ts
+crash: { twoCopies: true },
+```
+
+It records the upgrade as `power-loss` does, with the same needs and blind
+spots, and notes where another process can come in between: before SQLite takes
+a read or a write lock, while it holds the write lock, and after the app
+creates, renames or deletes a file. At each of these points it stops one copy of
+the target, runs a second one on the same database, and lets the first go on.
+If the second waits for a lock, both go on after 3 seconds, or longer when the
+upgrade is slow.
+
+- Either copy may fail because the database is locked, or refuse it. Another
+  error, such as `duplicate column name`, is a warning if nothing is lost.
+- A copy that reports no error must leave a finished upgrade, the same as a
+  normal one.
+- Afterwards the target has to open the database, with the same result.
+
+This catches a schema version that is read before the write lock is taken, so
+that both copies run the same migration, an app that carries on with the old
+schema when it finds the database locked, and temporary files that both copies
+give the same name. Read the version again after `BEGIN IMMEDIATE` to be safe.
+
+Both copies are the target release; an old one that is still open is not
+tested. SQLite's usual locks are the only ones vanwinkle knows, not those of
+other VFSes such as `unix-dotfile`.
 
 ### Other SQLite versions
 
