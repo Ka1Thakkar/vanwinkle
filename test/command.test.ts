@@ -21,7 +21,9 @@ if found > supported and bug != "opens-newer":
     sys.exit(int(os.environ.get("REFUSE_WITH", "64")))
 if found < supported:
     if os.environ.get("PIDFILE"):
+        # The second name has digits of its own that match the process id.
         temporary = "%s.%d.tmp-1" % (path, os.getpid())
+        if os.environ["PIDFILE"] == "uuid": temporary = "%s.%08d-0000-4000-8000-%012x.tmp" % (path, os.getpid(), int.from_bytes(os.urandom(6), "big"))
         open(temporary, "w").close()
         os.remove(temporary)
     if found >= 1 and bug == "hang":
@@ -145,6 +147,14 @@ describe("the command runtime", () => {
       assert.match(message, /: notes\.sqlite\.<pid>\.tmp-1$/);
       assert.doesNotMatch(point!.label, /\.\d+\.tmp/);
     }
+  });
+
+  it("shows random ids the same everywhere, so that one problem is one finding", async () => {
+    const report = await run({ env: { PIDFILE: "uuid" } }, { checks: ["crash"] });
+    const left = report.findings.filter(({ message }) => /left behind/.test(message));
+    assert.ok(left.length, show(report));
+    for (const { message } of left) assert.match(message, /notes\.sqlite\.<uuid>\.tmp/);
+    assert.doesNotMatch(show(report), /<pid>/);
   });
 
   it("compares integers past 2^53 in probe output exactly", async () => {

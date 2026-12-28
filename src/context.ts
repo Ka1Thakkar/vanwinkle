@@ -131,17 +131,17 @@ export function fileChanges(context: Context, expected: string, actual: string):
  * private subjects every name that is not from the config becomes a digest.
  */
 export function fileNames(context: Context, names: readonly string[], hidden: boolean): string {
-  return names.map((name) => hidden ? hideFile(context, name) : withoutPid(context, name)).join(", ");
+  return names.map((name) => hidden ? hideFile(context, name) : steadyName(context, name)).join(", ");
 }
 
-/** A process id in a file name, which would make the same finding read differently on every run. */
-const withoutPid = (context: Context, name: string) => name.replace(/\d+/g, (number) => (context.processes.has(number) ? "<pid>" : number));
+/** A file name without random ids and process ids, which would make the same finding read differently each time. */
+const steadyName = (context: Context, name: string) => stableLabel(name).replace(/\d+/g, (number) => (context.processes.has(number) ? "<pid>" : number));
 
 export const digest = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 8);
 
 function hideFile(context: Context, path: string): string {
   const known = new Set([context.loaded.database, ...["-wal", "-shm", "-journal"].map((suffix) => context.loaded.database + suffix), ...context.sidecars, "(outside)", "(descriptor)", ""]);
-  return path.split("/").map((part) => (known.has(part) ? part : `<file ${digest(stableLabel(withoutPid(context, part)))}>`)).join("/");
+  return path.split("/").map((part) => (known.has(part) ? part : `<file ${digest(steadyName(context, part))}>`)).join("/");
 }
 
 /** A crash point's label, without file names and quoted literals for private subjects. */
