@@ -335,6 +335,18 @@ export function compareStates(expected: DatabaseState, actual: DatabaseState, op
   return differences;
 }
 
+/** Columns (`t.c`) whose values differ between two states, in tables with the same number of rows. */
+export function differingColumns(a: DatabaseState, b: DatabaseState, options: Pick<CompareOptions, "volatile" | "generated"> = {}): string[] {
+  const { generated } = options;
+  const compared = (table: string, column: string) => !matches(options.volatile, table, column);
+  const [was, now] = [a, b].map((state) => (generated ? canonicalize(state, generated, compared) : state.tables)) as [DatabaseState["tables"], DatabaseState["tables"]];
+  return Object.entries(was).flatMap(([name, table]) => {
+    const other = now[name];
+    if (!other || other.rows !== table.rows) return [];
+    return table.columns.filter((column) => compared(name, column) && other.columns.includes(column) && tableDigest(table, [column]) !== tableDigest(other, [column])).map((column) => `${name}.${column}`);
+  });
+}
+
 export function healthProblems(state: DatabaseState): string[] {
   const problems: string[] = [];
   if (state.integrity !== "ok") problems.push(`integrity_check: ${state.integrity}`);

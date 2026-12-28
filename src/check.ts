@@ -1,44 +1,34 @@
-import { createHash } from "node:crypto";
 import { availableParallelism } from "node:os";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as setTimer } from "node:timers/promises";
-import { cacheDirectory, isCommandRuntime, loadConfig, type LoadedConfig, type Release } from "./config.ts";
+import { cacheDirectory, isCommandRuntime, loadConfig, type Release } from "./config.ts";
 import type { CrashEvent } from "./crash/instrument.ts";
-import { stableLabel } from "./crash/instrument.ts";
-import { appFiles, compareSidecars, extraFiles, hashDirectory, makeReadOnly, Scratch, sha256File, stateOf, UnreadableDatabase, type SidecarOptions } from "./files.ts";
+import { compareSidecars, hashDirectory, makeReadOnly, Scratch, sha256File, UnreadableDatabase } from "./files.ts";
 import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures } from "./fixtures.ts";
 import { PowerLoss } from "./crash/power.ts";
 import { firstRefused, Gate, recorderLibrary, recorderRejected, Replay, Unrecorded, type Recording } from "./crash/writes.ts";
 import { capturedSubject, fixtureSubject, type UpgradeSubject } from "./subjects.ts";
 import { plainValue } from "./plain.ts";
 import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
-import { runRelease, type RunOptions } from "./runtime/run.ts";
-import { GENERATED_UUID } from "./runtime/determinism.ts";
 import { libraryRejected, prepareEngine, writtenBy, type Engine } from "./sqlite/engines.ts";
-import { compareStates, healthProblems, missingFunction, registerStandIns, type CompareOptions, type DatabaseState } from "./sqlite/inspect.ts";
+import { checkStillOpen } from "./still-open.ts";
+import {
+  acrossRuns, CHECKS, couldNotRun, describe, differencesBetween, digest, fileChanges, fileNames, LOCKED, open, pointLabel, releaseById, state, stateOr, volatile,
+  type CheckName, type Context, type Finding, type FindingTarget, type Note, type Untested,
+} from "./context.ts";
+import { compareStates, healthProblems, missingFunction, registerStandIns, type DatabaseState } from "./sqlite/inspect.ts";
 
-export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash", "power-loss", "disk-full", "two-copies", "read-only", "sqlite-versions"] as const;
-export type CheckName = (typeof CHECKS)[number];
+export { CHECKS, type CheckName, type Finding, type FindingTarget, type Note, type Untested } from "./context.ts";
 /** Checks that run once per fixture; the others report on the target or on releases. */
-export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash", "power-loss", "disk-full", "two-copies", "read-only", "sqlite-versions"];
+export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash", "power-loss", "disk-full", "two-copies", "still-open", "read-only", "sqlite-versions"];
 /** Checks on states an interrupted upgrade leaves, whose findings name the point. */
 type Interruption = "crash" | "power-loss" | "disk-full" | "read-only";
 const interrupts = (check: CheckName): check is Interruption => check === "crash" || check === "power-loss" || check === "disk-full" || check === "read-only";
 /** Checks whose findings name a point of the upgrade. */
-const hasPoints = (check: CheckName) => interrupts(check) || check === "two-copies";
-
-export interface Finding {
-  readonly check: CheckName | "fixtures";
-  readonly severity: "fail" | "warn";
-  /** Fixture id, or `target` for checks on the target alone. */
-  readonly fixture: string;
-  readonly message: string;
-  /** For findings of the crash, power-loss, disk-full, two-copies and read-only checks: where. */
-  readonly point?: { readonly index: number; readonly label: string };
-}
+const hasPoints = (check: CheckName) => interrupts(check) || check === "two-copies" || check === "still-open";
 
 /** A finding with its id, for `vanwinkle explain <id>`. */
 export interface ReportedFinding extends Finding {
@@ -48,13 +38,6 @@ export interface ReportedFinding extends Finding {
 
 export function findingId(finding: Finding): string {
   return [finding.check, finding.fixture, ...(finding.point ? [finding.point.index] : [])].join("/");
-}
-
-/** What `explain` narrows a run to. */
-export interface FindingTarget {
-  readonly check: CheckName;
-  readonly fixture: string;
-  readonly point?: number;
 }
 
 export function parseFindingId(id: string): FindingTarget {
@@ -79,16 +62,11 @@ export interface CheckReport {
   readonly findings: readonly ReportedFinding[];
   /** Checks that could not run, such as every check on a fixture the target failed to open. Not passes. */
   readonly untested: readonly Untested[];
+  readonly notes: readonly Note[];
   /** `crashPoints` counts the points where a crash really happened. */
   readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number; durationMs: number };
   /** With `keep`: where the databases were kept, or null when they were private and deleted. */
   readonly kept?: string | null;
-}
-
-export interface Untested {
-  readonly check: CheckName;
-  readonly fixture: string;
-  readonly reason: string;
 }
 
 const UNSEEN = process.platform === "darwin"
@@ -109,27 +87,6 @@ export interface CheckOptions {
   readonly keepPrivate?: boolean;
 }
 
-interface Context {
-  readonly loaded: LoadedConfig;
-  scratch: Scratch;
-  readonly findings: Finding[];
-  readonly enabled: ReadonlySet<CheckName>;
-  readonly jobs: number;
-  readonly only?: FindingTarget;
-  /** Files that belong to the database, by name. */
-  readonly sidecars: readonly string[];
-  readonly untested: Untested[];
-  /** Processes that opened a database, whose ids may be in the names of files they left. */
-  readonly processes: Set<string>;
-  /** Other versions of SQLite, for the sqlite-versions check. */
-  engines: readonly Engine[];
-  /** Records what releases write, for the power-loss, disk-full and two-copies checks, and with commands for the crash check. Undefined when neither needs it. */
-  readonly recorder?: string;
-  /** Asked for by name, so not being able to run one is a failure. */
-  readonly named: ReadonlySet<CheckName>;
-  readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number };
-}
-
 export async function check(options: CheckOptions): Promise<CheckReport> {
   const started = performance.now();
   if (options.jobs !== undefined && (!Number.isInteger(options.jobs) || options.jobs < 1)) throw new Error(`jobs must be a whole number above 0, got ${options.jobs}`);
@@ -139,8 +96,9 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   const named = new Set<CheckName>(options.only ? [options.only.check] : options.checks ?? []);
   const enabled = options.only || options.checks ? named : new Set(CHECKS.filter((name) =>
     (name !== "power-loss" || loaded.config.crash?.powerLoss) && (name !== "disk-full" || loaded.config.crash?.diskFull) && (name !== "two-copies" || loaded.config.crash?.twoCopies) &&
-    (name !== "read-only" || loaded.config.crash?.readOnly) && (name !== "sqlite-versions" || loaded.config.sqlite?.length)));
+    (name !== "still-open" || loaded.config.crash?.stillOpen) && (name !== "read-only" || loaded.config.crash?.readOnly) && (name !== "sqlite-versions" || loaded.config.sqlite?.length)));
   if (enabled.has("sqlite-versions") && !loaded.config.sqlite?.length) throw new Error("The sqlite-versions check needs sqlite in the config: the versions to test, and how to run them");
+  if (enabled.has("still-open") && isCommandRuntime(loaded.config.runtime) && !loaded.config.runtime.command.use) throw new Error("With commands, the still-open check needs runtime.command.use, which keeps the database open and then writes to it");
   let recorder: string | undefined;
   let noRecorder: string | undefined;
   const recorded = (["crash", "power-loss", "disk-full", "two-copies"] as const).filter((name) => enabled.has(name) && (commands || name !== "crash"));
@@ -166,6 +124,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     only: options.only,
     sidecars: [...new Set([...(loaded.config.sidecars ?? []), ...(loaded.config.captured ?? []).flatMap((entry) => Object.keys(entry.sidecars ?? {}))])],
     untested: [],
+    notes: [],
     processes: new Set(),
     stats: { crashPoints: 0, distinctCrashStates: 0, releaseRuns: 0 },
   };
@@ -230,104 +189,13 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     checks: CHECKS.filter((name) => context.enabled.has(name)),
     findings: context.findings.map((finding) => ({ id: findingId(finding), ...finding })),
     untested: context.untested,
+    notes: context.notes,
     stats: { ...context.stats, durationMs: Math.round(performance.now() - started) },
     ...(options.keep ? { kept: keep ?? null } : {}),
   };
 }
 
 // ---------------------------------------------------------------------------
-
-function releaseById(loaded: LoadedConfig, id: string): Release {
-  const release = loaded.config.releases.find((r) => r.id === id);
-  if (!release) throw new Error(`Fixture written by unknown release ${id}`);
-  return release;
-}
-
-async function open(context: Context, release: Release, directory: string, options: RunOptions = {}): Promise<ChildOutcome> {
-  context.stats.releaseRuns++;
-  const outcome = await runRelease(context.loaded, release, directory, options);
-  if (outcome.pid !== undefined) context.processes.add(String(outcome.pid));
-  return outcome;
-}
-
-/**
- * An outcome for a finding. Its message comes from the app and may quote
- * data, so for private subjects only a digest is shown: identical errors
- * still group, and nothing of the text leaves the machine.
- */
-const describe = (outcome: ChildOutcome, hidden = false) => {
-  if (!("message" in outcome.result)) return outcome.result.status;
-  const { status, message } = outcome.result;
-  if (!hidden) return `${status}: ${message}`;
-  return `${status} (message hidden: private data; digest ${createHash("sha256").update(message).digest("hex").slice(0, 12)})`;
-};
-
-const state = (context: Context, directory: string) => stateOf(directory, context.loaded.database, context.loaded.config.migrations?.version);
-
-/** The state after a step, or undefined with a report when SQLite cannot read what the step left. */
-function stateOr(context: Context, directory: string, unreadable: (why: string) => void): DatabaseState | undefined {
-  try {
-    return state(context, directory);
-  } catch (error) {
-    if (!(error instanceof UnreadableDatabase)) throw error;
-    unreadable(`SQLite cannot read the database: ${error.message}`);
-    return undefined;
-  }
-}
-
-/** Every difference between two database directories: schema, data and the declared sidecar files. */
-function differencesBetween(
-  context: Context,
-  expected: { readonly directory: string; readonly state: DatabaseState },
-  actual: { readonly directory: string; readonly state: DatabaseState },
-  options: CompareOptions & SidecarOptions = {},
-): string[] {
-  return [
-    ...compareStates(expected.state, actual.state, options),
-    ...compareSidecars(expected.directory, actual.directory, context.sidecars, { ...options, ignore: [...(options.ignore ?? []), ...(options.volatile ?? [])] }),
-  ];
-}
-
-/** Undeclared files next to the database: those `actual` adds and those it lacks. */
-function fileChanges(context: Context, expected: string, actual: string): { added: string[]; missing: string[] } {
-  const ignore = new Set([context.loaded.database, ...context.sidecars]);
-  const was = appFiles(expected, ignore);
-  const now = appFiles(actual, ignore);
-  return { added: extraFiles(now, was), missing: extraFiles(was, now) };
-}
-
-/**
- * File names for a finding. An app may name files after its data, so for
- * private subjects every name that is not from the config becomes a digest.
- */
-function fileNames(context: Context, names: readonly string[], hidden: boolean): string {
-  return names.map((name) => hidden ? hideFile(context, name) : withoutPid(context, name)).join(", ");
-}
-
-/** A process id in a file name, which would make the same finding read differently on every run. */
-const withoutPid = (context: Context, name: string) => name.replace(/\d+/g, (number) => (context.processes.has(number) ? "<pid>" : number));
-
-const digest = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 8);
-
-function hideFile(context: Context, path: string): string {
-  const known = new Set([context.loaded.database, ...["-wal", "-shm", "-journal"].map((suffix) => context.loaded.database + suffix), ...context.sidecars, "(outside)", "(descriptor)", ""]);
-  return path.split("/").map((part) => (known.has(part) ? part : `<file ${digest(stableLabel(withoutPid(context, part)))}>`)).join("/");
-}
-
-/** A crash point's label, without file names and quoted literals for private subjects. */
-function pointLabel(context: Context, point: CrashEvent, hidden: boolean): string {
-  let label = point.label;
-  for (const file of [...(point.files ?? [])].sort((a, b) => b.length - a.length)) label = label.replaceAll(file, () => fileNames(context, [file], hidden));
-  return hidden ? redactPrivate(label) : label;
-}
-
-const volatile = (context: Context) => context.loaded.expect.volatile;
-
-/** For comparing two runs that took different routes: generated ids count as equal. */
-const acrossRuns = (context: Context) => ({
-  volatile: volatile(context),
-  generated: context.loaded.config.deterministic ? GENERATED_UUID : undefined,
-});
 
 /** Upgrade one fixture to the target and run every per-fixture check. Returns the golden directory. */
 async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<string | undefined> {
@@ -455,6 +323,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
     else await checkInterruptions(context, "read-only", fixture, fixtureRelease, atBase, atGolden);
   }
   if (enabled.has("two-copies") && context.recorder) await checkTwoCopies(context, context.recorder, fixture, atBase, atGolden);
+  if (enabled.has("still-open")) await checkStillOpen(context, fixture, fixtureRelease, atBase, atGolden);
   if (enabled.has("sqlite-versions")) await checkSqliteVersions(context, fixture, base, atGolden);
   return golden;
 }
@@ -781,12 +650,6 @@ function unrecorded(context: Context, check: CheckName, fixture: UpgradeSubject,
   couldNotRun(context, check, fixture, `${error.message}${error.file === undefined ? "" : `, starting with ${fileNames(context, [error.file], fixture.private)}`}; ${UNSEEN}`);
 }
 
-/** Not a pass: a failure when the check was asked for by name. */
-function couldNotRun(context: Context, check: CheckName, fixture: UpgradeSubject, reason: string): void {
-  if (context.named.has(check)) context.findings.push({ check, severity: "fail", fixture: fixture.id, message: `the ${check} check could not run: ${reason}` });
-  else context.untested.push({ check, fixture: fixture.id, reason });
-}
-
 /** Upgrades a copy of `start` on a disk that fills up at this point, and stays full. */
 async function fillDisk(context: Context, library: string, start: string, point: CrashEvent, label: string): Promise<Awaited<ReturnType<RecordedUpgrade["crash"]>>> {
   const directory = context.scratch.copy(start, label);
@@ -937,8 +800,6 @@ async function checkInterruptions(
 
 /** How long the first copy waits for the second at least, before both go on. */
 const PATIENCE_MS = 3_000;
-/** What SQLite says when another process has the lock. */
-const LOCKED = /\b(locked|busy)\b/i;
 
 /**
  * Two copies of the target that open the same database at once. The first
@@ -1085,16 +946,6 @@ async function litterAfterSecond(context: Context, check: Interruption, crashed:
   const { directory } = stopped;
   if ((await open(context, loaded.target, directory)).result.status !== "ok") return undefined;
   return fileChanges(context, golden, directory).added;
-}
-
-/**
- * Hides quoted literals in a vanwinkle-made label (SQL action and table, or a
- * file path), for private subjects. App-provided messages are not redacted
- * this way: they are dropped entirely (see `describe`), because no heuristic
- * can tell a private value from an identifier in free text.
- */
-export function redactPrivate(text: string): string {
-  return text.replace(/'(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|`[^`]*`/g, (match) => `${match[0]}<hidden>${match[0]}`);
 }
 
 interface ProbeDifference {

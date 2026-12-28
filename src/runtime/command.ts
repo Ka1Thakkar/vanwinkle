@@ -1,10 +1,12 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { basename, join } from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { trackRunning } from "../cleanup.ts";
 import type { Command, CommandRuntime, LoadedConfig, Release } from "../config.ts";
 import { Scratch } from "../files.ts";
 import { recordingEnvironment, type Recording } from "../crash/writes.ts";
 import { plainValue } from "../plain.ts";
+import { holdTimer, type Hold } from "./hold.ts";
 import type { ChildOutcome } from "./node.ts";
 
 /** Exit code by which a command says it refuses the database. */
@@ -12,6 +14,8 @@ export const REFUSED = 64;
 
 /** How long processes a command leaves behind may go on before they are stopped. */
 const SETTLE_MS = 5_000;
+/** What the `use` command prints once it has the database open. */
+const READY = /^vanwinkle: ready\r?$/m;
 const KEPT_OUTPUT = 8_000;
 const MAX_PROBE = 256 * 1024 * 1024;
 
@@ -49,8 +53,10 @@ export interface CommandRun {
   readonly directory: string;
   /** Holds the database. */
   readonly workDir: string;
-  readonly op: "open" | "seed";
+  readonly op: "open" | "seed" | "use";
   readonly probe?: boolean;
+  /** With `use`. */
+  readonly hold?: Hold;
   readonly timeoutMs: number;
   /** Records what `open` writes to the work directory. */
   readonly record?: Recording;
@@ -61,17 +67,18 @@ export interface CommandRun {
 /** Runs one release against one database with the config's commands. */
 export async function runCommands(run: CommandRun): Promise<ChildOutcome> {
   const { loaded, runtime, release, workDir } = run;
-  const { open, seed, probe } = runtime.command;
-  const step = (command: Command, directory: string, record?: Recording) => {
+  const { open, seed, probe, use } = runtime.command;
+  const step = (command: Command, directory: string, record?: Recording, hold?: Hold) => {
     const values: CommandValues = {
       config: loaded.directory, directory: run.directory, release: release.id,
       version: String(release.schemaVersion), db: join(directory, loaded.database),
     };
     const env = { ...commandEnvironment(runtime, values), ...run.env };
-    return execute(resolveCommand(command, release, values), run.directory, record ? recordingEnvironment(record, directory, env) : env, run.timeoutMs);
+    return execute(resolveCommand(command, release, values), run.directory, record ? recordingEnvironment(record, directory, env) : env, run.timeoutMs, hold);
   };
 
-  const opened = await step(open, workDir, run.record);
+  if (run.op === "use" && !use) throw new Error("runtime.command.use is required to keep a release open");
+  const opened = run.op === "use" ? await step(use!, workDir, undefined, run.hold) : await step(open, workDir, run.record);
   let lingering = opened.lingering;
   // The work directory has a random name, and the same failure should read the same on every run.
   const outcome = (result: ChildOutcome["result"], from: Execution): ChildOutcome => ({
@@ -177,8 +184,8 @@ export interface Execution {
  * Runs a command in its own process group, so that a timeout or an interrupt
  * also ends whatever it started, and waits for those processes too.
  */
-export async function execute(argv: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<Execution> {
-  const child = spawn(argv[0]!, argv.slice(1), { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+export async function execute(argv: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, hold?: Hold): Promise<Execution> {
+  const child = spawn(argv[0]!, argv.slice(1), { cwd, env, detached: true, stdio: [hold ? "pipe" : "ignore", "pipe", "pipe"] }) as ChildProcessByStdio<Writable | null, Readable, Readable>;
   const group = child.pid;
   const stop = () => { if (group !== undefined) killGroup(group); };
   const untrack = trackRunning(stop);
@@ -188,15 +195,27 @@ export async function execute(argv: readonly string[], cwd: string, env: NodeJS.
   let timedOut = false;
   child.stdout.on("data", (chunk: Buffer) => { if ((size += chunk.length) <= MAX_PROBE) stdout.push(chunk); });
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-KEPT_OUTPUT); });
+  if (hold) {
+    let printed = "";
+    const look = (chunk: Buffer) => {
+      printed += chunk.toString("latin1");
+      if (!READY.test(printed.slice(0, printed.lastIndexOf("\n") + 1))) return;
+      child.stdout.off("data", look);
+      hold.reached();
+    };
+    child.stdout.on("data", look);
+    child.stdin!.on("error", () => { /* it ended without reading */ });
+    void hold.ready.then(() => hold.resumed).then(() => child.stdin!.end("\n"));
+  }
   let closed = false;
   child.once("close", () => { closed = true; });
-  const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
+  const clear = holdTimer(timeoutMs, () => { timedOut = true; stop(); }, hold);
   try {
     const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done, fail) => {
       child.once("error", (error) => fail(new Error(`Could not start ${argv[0]} in ${cwd}: ${error.message}`)));
       child.once("exit", (exitCode, exitSignal) => done({ code: exitCode, signal: exitSignal }));
     });
-    clearTimeout(timer);
+    clear();
     // Output stays open while a process that left the group still holds it.
     const until = Date.now() + SETTLE_MS;
     const busy = () => !closed || groupAlive(group!);
@@ -210,7 +229,7 @@ export async function execute(argv: readonly string[], cwd: string, env: NodeJS.
     if (size > MAX_PROBE) throw new Error(`${argv[0]} printed more than ${MAX_PROBE / 1024 / 1024} MB`);
     return { pid: group, code, signal, stdout: Buffer.concat(stdout).toString("utf8"), stderr, timedOut, lingering };
   } finally {
-    clearTimeout(timer);
+    clear();
     untrack();
   }
 }

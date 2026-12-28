@@ -41,6 +41,12 @@ export interface Runtime<Module = any, Handle = any> {
   close(handle: Handle, release: Release): void | Promise<void>;
   /** Writes representative data through the release's own API, for fixtures. */
   seed?(handle: Handle, release: Release, module: Module): void | Promise<void>;
+  /**
+   * One write through the release's own API, for the `still-open` check, such
+   * as adding a note. It runs on a database that already holds what `seed`
+   * wrote, and may have been upgraded by a newer release in the meantime.
+   */
+  use?(handle: Handle, release: Release, module: Module): void | Promise<void>;
   /** An app-level read; old and new outputs must match after `normalizeProbe`. */
   probe?(handle: Handle, release: Release, module: Module): unknown;
   readonly command?: undefined;
@@ -68,6 +74,12 @@ export interface CommandRuntime {
     readonly seed?: Command;
     /** Prints what the app reads as one JSON value on stdout; see `Runtime.probe`. Runs on a copy, after `open`. */
     readonly probe?: Command;
+    /**
+     * For the `still-open` check: opens the database as the app does, prints
+     * the line `vanwinkle: ready`, waits for a line on stdin, writes something,
+     * closes and exits. By then a newer release may have upgraded the database.
+     */
+    readonly use?: Command;
     /** Prepares a release from git once, such as `["npm", "ci"]`; the result is cached. */
     readonly build?: Command;
     readonly env?: Readonly<Record<string, string>>;
@@ -242,6 +254,12 @@ export interface Config {
      * that upgrade the same database at once. Off by default.
      */
     readonly twoCopies?: boolean;
+    /**
+     * Run the `still-open` check with the others: an old release that has the
+     * database open while the target upgrades it, and then writes to it with
+     * `runtime.use`. Off by default.
+     */
+    readonly stillOpen?: boolean;
     /**
      * Run the `read-only` check with the others: an upgrade that may not
      * write to the database, its directory or both. Off by default.

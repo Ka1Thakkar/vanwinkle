@@ -3,6 +3,7 @@ import { isCommandRuntime, prepareRelease, type LoadedConfig, type Release } fro
 import { recordingEnvironment, type Recording } from "../crash/writes.ts";
 import { runCommands } from "./command.ts";
 import { DEFAULT_TIMEOUT_MS, runChild, type ChildOutcome } from "./node.ts";
+import type { Hold } from "./hold.ts";
 import type { ChildJob } from "./protocol.ts";
 import type { Engine } from "../sqlite/engines.ts";
 
@@ -11,6 +12,8 @@ export type RunOptions = Partial<Pick<ChildJob, "op" | "probe" | "crash" | "aban
   readonly record?: Recording;
   /** Another SQLite to run it on. */
   readonly engine?: Engine;
+  /** With `op: "use"`: when the release goes on from having the database open to writing. */
+  readonly hold?: Hold;
   /** Added to the time it may take, for a run that has to wait. */
   readonly extraMs?: number;
 };
@@ -22,12 +25,12 @@ export async function runRelease(loaded: LoadedConfig, release: Release, workDir
   const { runtime } = loaded.config;
   if (isCommandRuntime(runtime)) {
     if (options.crash || options.abandon) throw new Error("The command runtime cannot stop a release partway");
-    return runCommands({ loaded, runtime, release, directory, workDir, op: options.op ?? "open", probe: options.probe, record: options.record, env: options.engine?.env, timeoutMs });
+    return runCommands({ loaded, runtime, release, directory, workDir, op: options.op ?? "open", probe: options.probe, hold: options.hold, record: options.record, env: options.engine?.env, timeoutMs });
   }
-  const { record, engine, extraMs: _, ...job } = options;
+  const { record, engine, hold, extraMs: _, ...job } = options;
   const env = { ...process.env, ...engine?.env };
   return runChild({
     configPath: loaded.path, releaseId: release.id, modulePath: module!, directory,
     dbPath: join(workDir, loaded.database), workDir, op: "open", ...job,
-  }, timeoutMs, { node: engine?.node, env: record ? recordingEnvironment(record, workDir, env) : env });
+  }, timeoutMs, { node: engine?.node, hold, env: record ? recordingEnvironment(record, workDir, env) : env });
 }
