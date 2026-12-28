@@ -3,6 +3,11 @@
 Until 1.0, a minor version may change the config, the reports or what a check
 finds.
 
+## Unreleased
+
+- A random id in the name of a leftover file is shown as `<uuid>` or `<hex>`, so
+  one problem is one finding. Digits inside one were sometimes shown as `<pid>`.
+
 ## 0.3.0
 
 - A new check, `still-open`: an old release that has the database open during the
