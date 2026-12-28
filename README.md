@@ -301,6 +301,9 @@ runtime: {
 
 The release that made the fixture opens it and stays open while the target
 upgrades it. Then it writes, closes, and the target opens the database again.
+It also tries the write in the middle of the upgrade, at the points that
+`two-copies` uses. That part has the same needs and blind spots; without a C
+compiler it is left out, with a note.
 
 - If the old release reported that its write worked, the database has to be the
   same as when it had written before the upgrade. Missing rows are a failure,
@@ -309,14 +312,14 @@ upgrades it. Then it writes, closes, and the target opens the database again.
 - The upgrade may fail because the database is locked. If it reports no error,
   it has to be complete.
 
-This catches an upgrade that renames a new file over the old one, after which
-the old release writes to a file nobody reads, and rows that only reach a table
+This catches an upgrade that renames a new file over the old one, so that what
+the old release writes goes to a file nobody reads, and rows that only reach a table
 the new release copied to another one. An old release that opens a newer
 database again is what `retreat` tests.
 
 `use` runs after `seed`, so it must not need an empty database. Without it, the
 old release only stays open and closes. Values that differ each time, such as
-random ids, are found by running everything twice, and left out with a note.
+random ids, are found by making the comparison run twice, and left out with a note.
 
 With commands, `use` is one program. It opens the database, prints the line
 `vanwinkle: ready` (flush it), waits for a line on stdin, then writes, closes and

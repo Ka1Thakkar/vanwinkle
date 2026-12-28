@@ -58,8 +58,10 @@ export interface Context {
   readonly processes: Set<string>;
   /** Other versions of SQLite, for the sqlite-versions check. */
   engines: readonly Engine[];
-  /** Records what releases write, for the power-loss, disk-full and two-copies checks, and with commands for the crash check. Undefined when neither needs it. */
+  /** Records what releases write, for the power-loss, disk-full, two-copies and still-open checks, and with commands for the crash check. Undefined when neither needs it. */
   readonly recorder?: string;
+  /** Why there is no recorder, when a check wanted it. */
+  readonly noRecorder?: string;
   /** Asked for by name, so not being able to run one is a failure. */
   readonly named: ReadonlySet<CheckName>;
   readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number };
