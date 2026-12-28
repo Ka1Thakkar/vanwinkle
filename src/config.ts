@@ -29,6 +29,11 @@ export interface Release {
   readonly refusal?: RegExp;
   /** Declare that this release may open newer databases (it is forward compatible). */
   readonly opensNewer?: boolean;
+  /**
+   * Nobody has a database from this release yet, so a schema version that only
+   * it has needs no fixture. `gitReleases` sets it for a target that follows a ref.
+   */
+  readonly unreleased?: boolean;
 }
 
 /**

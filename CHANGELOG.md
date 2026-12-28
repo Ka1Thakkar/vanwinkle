@@ -8,6 +8,10 @@ finds.
 - `expect.leftovers` names files that an interrupted upgrade leaves on purpose.
   With `goneAfterMinutes`, vanwinkle moves the clock ahead and checks that the app
   removes them.
+- `discover.tags` finds releases by git tag, so versions that never shipped are
+  left out. The target then follows its ref, so CI tests the commit it runs on.
+- `releases discover --check` fails when the releases file misses a schema version.
+  In the Action: `check-releases`.
 - A random id in the name of a leftover file is shown as `<uuid>` or `<hex>`, so
   one problem is one finding. Digits inside one were sometimes shown as `<pid>`.
 

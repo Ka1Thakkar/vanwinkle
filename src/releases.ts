@@ -2,13 +2,13 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Release } from "./config.ts";
-import { commitInfo, commitsTouching, resolveCommit, showFile, showFolder, type CommitInfo } from "./git.ts";
+import { commitInfo, commitsTouching, resolveCommit, taggedCommits, showFile, showFolder, type CommitInfo } from "./git.ts";
 import type { GitSource } from "./materialize.ts";
 import type { MigrationFormat } from "./migrations.ts";
 
 /**
- * Finds releases in git history for subjects without release tags: for each
- * schema version, the first commit whose migrations file declares it. That
+ * Finds releases in git history: for each schema version, the first commit
+ * whose migrations file declares it or, with `tags`, the first tagged one. That
  * commit writes the fixture for that version.
  */
 export interface DiscoverConfig {
@@ -21,7 +21,16 @@ export interface DiscoverConfig {
     readonly ref: string;
     /** Overrides the top-level `firstParent` for this history. */
     readonly firstParent?: boolean;
+    /** Overrides the top-level `tags` for this history. */
+    readonly tags?: string;
   }[];
+  /**
+   * Only look at tagged commits, with tags that match this glob, such as `v*`:
+   * the versions users could install. Commits in between, whose migrations may
+   * have changed before they shipped, are left out. The release being tested is
+   * then `ref` itself, looked up on every run, so `HEAD` tests what is checked out.
+   */
+  readonly tags?: string;
   /**
    * The file whose history defines the schema versions, relative to the
    * repository root. Not needed with `Config.migrations`, which names a folder.
@@ -50,9 +59,12 @@ export interface DiscoveredRelease {
   /**
    * `introduces`: the first commit with this schema version; it writes the fixture.
    * `last`: the last commit at this version, when the file changed after it was introduced.
-   * `head`: the tip of the last source, the release being tested.
+   * `head`: the tip of the last source, the release being tested. With `tags`,
+   * its `commit` is the ref, so it moves along.
    */
   readonly role: "introduces" | "last" | "head";
+  /** Set when `commit` is a ref, which may be at a version nobody has yet. */
+  readonly unreleased?: true;
 }
 
 export interface ReleasesFile {
@@ -67,6 +79,8 @@ export interface DiscoveryResult {
   readonly changes: readonly string[];
   /** Commits whose schema version went backwards (reverts). They are skipped. */
   readonly skipped: readonly string[];
+  /** Why the previous file no longer covers every schema version, if so. */
+  readonly outdated: readonly string[];
 }
 
 const DEFAULT_PATTERN = /\bversion\s*:\s*(\d+)/g;
@@ -81,7 +95,8 @@ export function schemaVersionIn(text: string, pattern: RegExp = DEFAULT_PATTERN)
   return max;
 }
 
-export function discoverReleases(discover: DiscoverConfig, configDirectory: string, migrations?: MigrationFormat): DiscoveryResult {
+/** With `write: false` the releases file stays as it is, and only the result says what would change. */
+export function discoverReleases(discover: DiscoverConfig, configDirectory: string, migrations?: MigrationFormat, { write = true }: { readonly write?: boolean } = {}): DiscoveryResult {
   if (migrations && !migrations.folder !== !migrations.describe) throw new Error("migrations needs both folder and describe for releases discover, or neither");
   const describe = migrations?.describe?.bind(migrations);
   const path = migrations?.folder ?? discover.file;
@@ -101,16 +116,16 @@ export function discoverReleases(discover: DiscoverConfig, configDirectory: stri
   const releases: DiscoveredRelease[] = [];
   const skipped: string[] = [];
   let highest = -Infinity;
-  let last: { repo: string; commit: string; version: number; text: string } | undefined;
+  let last: { repo: string; commit: string; version: number; text: string; ref?: string } | undefined;
   // The newest commit at the current highest version whose file differs from
   // the introducing commit's. Migrations edited after they were introduced
   // show up as a second release at the same version.
   let introducedText: string | undefined;
-  let edited: { repo: string; info: CommitInfo; text: string } | undefined;
+  let edited: { repo: string; info: CommitInfo & { readonly tag?: string }; text: string } | undefined;
   const flushEdited = () => {
     if (!edited) return;
     releases.push({
-      id: `v${highest}-last@${edited.info.commit.slice(0, 7)}`, schemaVersion: highest, repo: relativeRepo(edited.repo),
+      id: edited.info.tag ?? `v${highest}-last@${edited.info.commit.slice(0, 7)}`, schemaVersion: highest, repo: relativeRepo(edited.repo),
       commit: edited.info.commit, date: edited.info.date, subject: edited.info.subject, role: "last",
     });
     edited = undefined;
@@ -118,7 +133,12 @@ export function discoverReleases(discover: DiscoverConfig, configDirectory: stri
 
   for (const source of discover.sources) {
     const repo = resolve(configDirectory, source.repo);
-    for (const info of commitsTouching(repo, source.ref, path, source.firstParent ?? discover.firstParent ?? true)) {
+    const tags = source.tags ?? discover.tags;
+    const commits: readonly (CommitInfo & { readonly tag?: string })[] = tags === undefined
+      ? commitsTouching(repo, source.ref, path, source.firstParent ?? discover.firstParent ?? true)
+      : taggedCommits(repo, tags);
+    if (tags !== undefined && !commits.length) throw new Error(`No tag matches ${tags} in ${repo}. If it is a fresh clone, fetch the tags (actions/checkout: fetch-depth: 0).`);
+    for (const info of commits) {
       const { text, version } = read(repo, info.commit);
       if (version === undefined) continue;
       if (version < highest) {
@@ -128,7 +148,7 @@ export function discoverReleases(discover: DiscoverConfig, configDirectory: stri
       if (version > highest) {
         flushEdited();
         releases.push({
-          id: `v${version}@${info.commit.slice(0, 7)}`, schemaVersion: version, repo: relativeRepo(repo),
+          id: info.tag ?? `v${version}@${info.commit.slice(0, 7)}`, schemaVersion: version, repo: relativeRepo(repo),
           commit: info.commit, date: info.date, subject: info.subject, role: "introduces",
         });
         highest = version;
@@ -141,17 +161,20 @@ export function discoverReleases(discover: DiscoverConfig, configDirectory: stri
     }
     const tip = resolveCommit(repo, source.ref);
     const { text: tipText, version: tipVersion } = read(repo, tip);
-    if (tipVersion !== undefined) last = { repo, commit: tip, version: tipVersion, text: tipText! };
+    if (tipVersion !== undefined) last = { repo, commit: tip, version: tipVersion, text: tipText!, ...(tags === undefined ? {} : { ref: source.ref }) };
   }
   // For the newest version, the head release stands in for its last edit, unless the edit was undone since.
   if (!(last && last.version === highest && last.text === edited?.text && last.commit !== releases.at(-1)?.commit)) flushEdited();
   if (!releases.length) throw new Error(`No schema versions found in the history of ${path}`);
 
   // The target is what ships next: the tip of the newest history.
-  if (last && last.commit !== releases.at(-1)!.commit) {
+  if (last && (last.ref !== undefined || last.commit !== releases.at(-1)!.commit)) {
     if (last.version < highest) throw new Error(`The tip of the last source declares schema ${last.version}, below ${highest}`);
     const info = commitInfo(last.repo, last.commit);
-    releases.push({
+    // A ref moves along, so nothing about today's commit belongs in the file.
+    releases.push(last.ref !== undefined ? {
+      id: "head", schemaVersion: last.version, repo: relativeRepo(last.repo), commit: last.ref, date: "", subject: `whatever ${last.ref} is when it runs`, role: "head", unreleased: true,
+    } : {
       id: `head@${last.commit.slice(0, 7)}`, schemaVersion: last.version, repo: relativeRepo(last.repo),
       commit: last.commit, date: info.date, subject: info.subject, role: "head",
     });
@@ -160,8 +183,26 @@ export function discoverReleases(discover: DiscoverConfig, configDirectory: stri
   const previous = existsSync(out) ? (JSON.parse(readFileSync(out, "utf8")) as ReleasesFile) : undefined;
   const changes = previous ? diffReleases(previous.releases, releases) : [];
   const next: ReleasesFile = { file: path, releases };
-  writeFileSync(out, `${JSON.stringify(next, null, 2)}\n`);
-  return { path: out, releases, changes, skipped };
+  if (write) writeFileSync(out, `${JSON.stringify(next, null, 2)}\n`);
+  return { path: out, releases, changes, skipped, outdated: previous ? missingFrom(previous.releases, releases) : [`${out} does not exist`] };
+}
+
+/**
+ * What makes a releases file miss a schema version, or say the wrong one. Later
+ * edits at the same version and a head that moved on are left out: those
+ * happen all the time, and do not take away coverage.
+ */
+function missingFrom(before: readonly DiscoveredRelease[], after: readonly DiscoveredRelease[]): string[] {
+  const problems: string[] = [];
+  const introduced = new Map(before.filter((r) => r.role === "introduces").map((r) => [r.schemaVersion, r]));
+  for (const release of after.filter((r) => r.role === "introduces")) {
+    const was = introduced.get(release.schemaVersion);
+    if (!was) problems.push(`schema ${release.schemaVersion} is missing (${release.id})`);
+    else if (was.commit !== release.commit) problems.push(`schema ${release.schemaVersion} comes from ${release.id} now, not from ${was.id}`);
+  }
+  const [was, now] = [before, after].map((list) => list.find((r) => r.role === "head"));
+  if (was && now && was.schemaVersion !== now.schemaVersion) problems.push(`the release being tested has schema ${now.schemaVersion}, not ${was.schemaVersion}`);
+  return problems;
 }
 
 function diffReleases(before: readonly DiscoveredRelease[], after: readonly DiscoveredRelease[]): string[] {
@@ -204,6 +245,7 @@ export function gitReleases(
       schemaVersion: release.schemaVersion,
       source: { ...buildOptions, repo: resolve(dirname(path), release.repo), commit: release.commit },
       ...(options === undefined ? {} : { options }),
+      ...(release.unreleased ? { unreleased: true } : {}),
     };
   });
 }

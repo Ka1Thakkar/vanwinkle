@@ -33,6 +33,9 @@ inputs:
   retention-days:
     description: Days to keep the artifact.
     default: "7"
+  check-releases:
+    description: Also fail when the releases file misses a schema version (vanwinkle releases discover --check).
+    default: "false"
   cache:
     description: Cache the releases built from git history between runs.
     default: "true"
@@ -162,3 +165,15 @@ runs:
       run: |
         if [ "$CODE" = "2" ]; then echo "::error title=vanwinkle::vanwinkle could not run; see the step above"; fi
         exit "$CODE"
+
+    - name: Check that the releases file is up to date
+      if: always() && inputs.check-releases == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_CONFIG: ${{ inputs.config }}
+        CLI: ${{ github.action_path }}/src/cli.ts
+      run: |
+        node --no-warnings "$CLI" releases discover --check --config "$INPUT_CONFIG" && exit 0
+        echo "::error title=vanwinkle::The releases file is out of date; see the step \"Check that the releases file is up to date\""
+        exit 1

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -237,6 +237,68 @@ describe("releases from git history", () => {
       console.log(JSON.stringify(discoverReleases({ sources: [{ repo: "./restored", ref: "main" }], file: ${JSON.stringify(discover.file)}, out: "restored.json" }, ${JSON.stringify(root)}).releases.map((r) => [r.role, r.subject])));`;
     const out = execFileSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", script], { encoding: "utf8", env: { ...process.env, GIT_DIR: join(root, "a", ".git") } });
     assert.deepEqual(JSON.parse(out), [["introduces", "schema 2"], ["last", "edit"], ["head", "restore"]]);
+  });
+
+  describe("with tags", () => {
+    let repo: string;
+    let config: string;
+    const made: Record<string, string> = {};
+    const found = () => discoverReleases({ sources: [{ repo: "./tagged", ref: "HEAD" }], tags: "v*", file: discover.file!, out: "tagged.json" }, root);
+    const cli = (...args: string[]) => spawnSync(process.execPath, ["--no-warnings", join(import.meta.dirname, "../src/cli.ts"), ...args, "--config", config], { encoding: "utf8" });
+
+    before(() => {
+      repo = join(root, "tagged");
+      mkdirSync(repo);
+      git(repo, "init", "-q", "-b", "main");
+      made.one = commit(repo, workspace(1), "schema 1");
+      git(repo, "tag", "v1.0");
+      git(repo, "tag", "-a", "v1.1", "-m", "the same commit");
+      commit(repo, workspace(2), "schema 2, edited before it shipped");
+      made.two = commit(repo, workspace(2, "", editMigration2), "schema 2");
+      git(repo, "tag", "nightly-1");
+      git(repo, "tag", "-a", "v2.0", "-m", "annotated");
+      config = join(root, "tagged.config.ts");
+      writeFileSync(config, readFileSync(configPath, "utf8")
+        .replace(`sources: [{ repo: "./a", ref: "main" }, { repo: "./b", ref: "main" }],`, `sources: [{ repo: "./tagged", ref: "HEAD" }], tags: "v*", out: "tagged.json",`)
+        .replace("./releases.json", "./tagged.json").replace(`dir: "./fixtures"`, `dir: "./fixtures-tagged"`));
+    });
+
+    it("takes the first tag of each schema version, and a target that follows its ref", () => {
+      assert.deepEqual(found().releases.map((r) => [r.id, r.schemaVersion, r.commit, r.role]), [
+        ["v1.0", 1, made.one, "introduces"],
+        ["v2.0", 2, made.two, "introduces"],
+        ["head", 2, "HEAD", "head"],
+      ]);
+      assert.throws(() => discoverReleases({ sources: [{ repo: "./tagged", ref: "HEAD" }], tags: "x*", file: discover.file!, out: "none.json" }, root), /No tag matches x\*.*fetch-depth: 0/s);
+    });
+
+    it("tests the checked-out commit, without a fixture for a schema nobody has yet", () => {
+      found();
+      assert.equal(cli("releases", "discover", "--check").status, 0);
+      // In its own process each time, since a config is only imported once.
+      const checked = (...checks: string[]) => JSON.parse(cli("check", "--checks", checks.join(), "--format", "json").stdout) as Awaited<ReturnType<typeof check>>;
+      assert.equal(cli("fixtures", "capture").status, 0);
+
+      // The next commit adds schema 3. Nothing has to be captured, but the file has to say so.
+      commit(repo, workspace(3), "schema 3");
+      const before = readFileSync(join(root, "tagged.json"), "utf8");
+      const stale = cli("releases", "discover", "--check");
+      assert.equal(stale.status, 1, stale.stderr);
+      assert.match(stale.stdout, /the release being tested has schema 3, not 2/);
+      assert.equal(readFileSync(join(root, "tagged.json"), "utf8"), before);
+      found();
+      assert.equal(cli("releases", "discover", "--check").status, 0);
+      const report = checked("upgrade", "preservation", "retreat");
+      assert.deepEqual([report.target, report.fixtures, report.findings], ["head", ["schema-1", "schema-2"], []]);
+
+      // Once it ships, it needs a fixture like the others.
+      git(repo, "tag", "v3.0");
+      const shipped = cli("releases", "discover", "--check");
+      assert.equal(shipped.status, 1);
+      assert.match(shipped.stdout, /schema 3 is missing \(v3\.0\)/);
+      found();
+      assert.match(checked("upgrade").findings.map((f) => f.message).join(), /schema version 3 \(v3\.0\) has no fixture/);
+    });
   });
 
   it("flags a schema version whose introducing commit changed", () => {
