@@ -15,6 +15,7 @@ import { plainValue } from "./plain.ts";
 import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
 import { libraryRejected, prepareEngine, writtenBy, type Engine } from "./sqlite/engines.ts";
 import { chooseMeetings, patienceFor, readMeetings, spread, unrecorded } from "./meetings.ts";
+import { undeclared, unexpectedLeftovers, unusedLeftovers } from "./leftovers.ts";
 import { checkStillOpen } from "./still-open.ts";
 import {
   acrossRuns, CHECKS, couldNotRun, describe, differencesBetween, digest, fileChanges, fileNames, LOCKED, open, pointLabel, releaseById, state, stateOr, volatile,
@@ -124,6 +125,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     sidecars: [...new Set([...(loaded.config.sidecars ?? []), ...(loaded.config.captured ?? []).flatMap((entry) => Object.keys(entry.sidecars ?? {}))])],
     untested: [],
     notes: [],
+    leftoversSeen: new Set(),
     processes: new Set(),
     stats: { crashPoints: 0, distinctCrashStates: 0, releaseRuns: 0 },
   };
@@ -174,6 +176,10 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
       else context.untested.push({ check: "retreat", fixture: "target", reason: NO_DATABASE });
     }
     if (context.enabled.has("same-version")) await checkSameVersion(context);
+    // Only a full run says anything about an entry that nothing matched.
+    if (context.enabled.has("crash") && !options.only && !options.checks && upgraded.length) {
+      for (const pattern of unusedLeftovers(context)) context.notes.push({ check: "crash", fixture: "target", message: `expect.leftovers names ${pattern}, but no such file was left behind` });
+    }
   } finally {
     context.scratch.dispose();
     libraries.dispose();
@@ -737,9 +743,13 @@ async function checkInterruptions(
       for (const difference of now ? differencesBetween(context, golden, { directory: recovered, state: now }, acrossRuns(context)) : []) {
         add("fail", `${after} and reopen, the database differs from an uninterrupted upgrade: ${difference}`, point);
       }
-      const { added: litter, missing } = fileChanges(context, golden.directory, recovered);
+      const { added, missing } = fileChanges(context, golden.directory, recovered);
       const shown = (names: readonly string[]) => fileNames(context, names, fixture.private);
       if (missing.length) add("warn", `files an uninterrupted upgrade leaves are missing after recovery: ${shown(missing)}`, point);
+      const litter = await unexpectedLeftovers(context, check, fixture, recovered, added, {
+        added: () => fileChanges(context, golden.directory, recovered).added,
+        fail: (problem) => add("fail", `${after} and recovery, ${problem}`, point),
+      });
       if (litter.length) {
         const twice = check !== "power-loss" && await litterAfterSecond(context, check, crashed, point, golden.directory);
         if (twice && twice.length > litter.length) {
@@ -861,7 +871,11 @@ async function checkTwoCopies(
         add("fail", `after two copies upgraded at once and reopen, the database differs from a normal upgrade: ${difference}`, point);
       }
       if (missing.length) add("warn", `files a normal upgrade leaves are missing after two at once: ${fileNames(context, missing, fixture.private)}`, point);
-      if (added.length) add("warn", `files left behind after two copies upgraded at once: ${fileNames(context, added, fixture.private)}`, point);
+      const litter = await unexpectedLeftovers(context, "two-copies", fixture, directory, added, {
+        added: () => fileChanges(context, golden.directory, directory).added,
+        fail: (problem) => add("fail", `after two copies upgraded at once, ${problem}`, point),
+      });
+      if (litter.length) add("warn", `files left behind after two copies upgraded at once: ${fileNames(context, litter, fixture.private)}`, point);
     });
     if (points.length && !reached) add("fail", "no point was reached again after recording, so nothing was tested");
   } finally {
@@ -918,7 +932,7 @@ async function litterAfterSecond(context: Context, check: Interruption, crashed:
   if (!stopped || "missed" in stopped) return undefined;
   const { directory } = stopped;
   if ((await open(context, loaded.target, directory)).result.status !== "ok") return undefined;
-  return fileChanges(context, golden, directory).added;
+  return undeclared(context, fileChanges(context, golden, directory).added);
 }
 
 interface ProbeDifference {

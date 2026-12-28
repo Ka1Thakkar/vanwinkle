@@ -52,6 +52,24 @@ warning (`--strict` makes warnings fail). If crashing at the same point a
 second time leaves more of them, it is a failure: on a real device they
 would keep piling up.
 
+An app may have to keep them for a while, because another copy of it could still
+be writing one. Then say how long:
+
+```ts
+expect: {
+  leftovers: {
+    "app.sqlite.backup-*.<uuid>.tmp": { reason: "another copy may be writing it", goneAfterMinutes: 61 },
+  },
+},
+```
+
+vanwinkle opens the database once more with the clock that far ahead, and fails if
+the files are still there. `*` stands for any part of a name; random ids are
+written as findings show them (`<uuid>`, `<hex>`, `<pid>`). The clock is `Date`
+in the app's own process, not SQLite's `datetime('now')`, so this needs the Node
+runtime. A reason alone, `"*.tmp": "why"`, accepts the files without this test, with
+either runtime.
+
 Files listed in `sidecars` count as part of the database: losing or changing
 one fails the same checks as losing data. Work a release starts and leaves
 running is waited for after `runtime.close`, so an error in it fails the

@@ -54,6 +54,8 @@ export interface Context {
   readonly sidecars: readonly string[];
   readonly untested: Untested[];
   readonly notes: Note[];
+  /** Entries of `expect.leftovers` that a file matched. */
+  readonly leftoversSeen: Set<string>;
   /** Processes that opened a database, whose ids may be in the names of files they left. */
   readonly processes: Set<string>;
   /** Other versions of SQLite, for the sqlite-versions check. */
@@ -135,7 +137,7 @@ export function fileNames(context: Context, names: readonly string[], hidden: bo
 }
 
 /** A file name without random ids and process ids, which would make the same finding read differently each time. */
-const steadyName = (context: Context, name: string) => stableLabel(name).replace(/\d+/g, (number) => (context.processes.has(number) ? "<pid>" : number));
+export const steadyName = (context: Context, name: string) => stableLabel(name).replace(/\d+/g, (number) => (context.processes.has(number) ? "<pid>" : number));
 
 export const digest = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 8);
 

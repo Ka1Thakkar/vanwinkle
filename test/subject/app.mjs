@@ -10,6 +10,8 @@
 //   backupOnce: true      like backup, but skips it when one for this version
 //                         seems to exist already, counting a leftover temp
 //                         file as one, so leftovers never multiply
+//   sweepAfter: 60        removes leftover temp files of the backup when opening,
+//                         once they are that many minutes old (not a bug)
 //   dropPinned: true      migration 3 forgets to copy one column
 //   doubleIds: true       migration 3 copies ids through a double, as code
 //                         that moves rows through JavaScript numbers does, so
@@ -23,8 +25,8 @@
 //                         "stale", which throws away committed data that a
 //                         killed app never checkpointed
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, renameSync, rmSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { existsSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export const migrations = [
@@ -69,6 +71,7 @@ export function makeApp(options) {
     refuseNewer = true,
     backup = false,
     backupOnce = false,
+    sweepAfter,
     dropPinned = false,
     doubleIds = false,
     freshSchema = false,
@@ -119,6 +122,12 @@ export function makeApp(options) {
     open(path) {
       const isNew = path === ":memory:" || !existsSync(path);
       if (clearStaleWal && path !== ":memory:") rmSync(`${path}-wal`, { force: true });
+      if (sweepAfter !== undefined && path !== ":memory:") {
+        for (const name of readdirSync(dirname(path)).filter((entry) => entry.endsWith(".tmp"))) {
+          const file = join(dirname(path), name);
+          if (Date.now() - statSync(file).ctimeMs > sweepAfter * 60_000) rmSync(file);
+        }
+      }
       const db = new DatabaseSync(path);
       try {
         db.exec("PRAGMA foreign_keys = ON");

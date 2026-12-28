@@ -9,6 +9,7 @@ import type { CrashEvent } from "./crash/instrument.ts";
 import { Gate, recorderRejected, Unrecorded, type Recording } from "./crash/writes.ts";
 import { Scratch } from "./files.ts";
 import { chooseMeetings, patienceFor, readMeetings, unrecorded } from "./meetings.ts";
+import { unexpectedLeftovers } from "./leftovers.ts";
 import { Hold } from "./runtime/hold.ts";
 import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
 import { compareStates, differingColumns, healthProblems, type DatabaseState } from "./sqlite/inspect.ts";
@@ -92,7 +93,11 @@ export async function checkStillOpen(context: Context, fixture: UpgradeSubject, 
         : `${release.id} reported an error when it wrote, and the database is not as a normal upgrade leaves it: ${difference}`, point);
     }
     const { added } = fileChanges(context, expected.directory, directory);
-    if (added.length) add("warn", `files left behind ${after}: ${fileNames(context, added, fixture.private)}`, point);
+    const litter = await unexpectedLeftovers(context, CHECK, fixture, directory, added, {
+      added: () => fileChanges(context, expected.directory, directory).added,
+      fail: (problem) => add("fail", `${after}, ${problem}`, point),
+    });
+    if (litter.length) add("warn", `files left behind ${after}: ${fileNames(context, litter, fixture.private)}`, point);
   };
 
   if (context.only?.point === undefined) {

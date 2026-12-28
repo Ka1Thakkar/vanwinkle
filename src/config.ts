@@ -199,6 +199,15 @@ export interface Config {
      * still compared.
      */
     readonly probe?: Readonly<Record<string, string>>;
+    /**
+     * Files an interrupted upgrade leaves next to the database, on purpose, by
+     * name. `*` stands for any part of a name, and random ids are written as
+     * findings show them: `<uuid>`, `<hex>` and `<pid>`. Mapped to a reason, or
+     * to how long the app keeps them: vanwinkle then opens the database again
+     * with the clock that far ahead, and fails if they are still there. That
+     * needs the node runtime.
+     */
+    readonly leftovers?: Readonly<Record<string, string | { readonly reason: string; readonly goneAfterMinutes: number }>>;
   };
   readonly normalizeProbe?: (output: unknown, release: Release) => unknown;
   /**
@@ -313,6 +322,11 @@ export async function loadConfig(path: string): Promise<LoadedConfig> {
     previous = release.schemaVersion;
   }
   for (const id of Object.keys(config.expect?.probe ?? {})) if (!ids.has(id)) throw new Error(`expect.probe names ${id}, which is not in releases`);
+  for (const [pattern, value] of Object.entries(config.expect?.leftovers ?? {})) {
+    if (typeof value === "string") continue;
+    if (commands) throw new Error(`expect.leftovers "${pattern}": goneAfterMinutes needs the node runtime, since vanwinkle cannot move a command's clock; give only a reason`);
+    if (!Number.isFinite(value.goneAfterMinutes) || value.goneAfterMinutes <= 0) throw new Error(`expect.leftovers "${pattern}": goneAfterMinutes must be above 0, got ${value.goneAfterMinutes}`);
+  }
   const whole = (name: string, value: number | undefined, least: number) => {
     if (value !== undefined && (!Number.isSafeInteger(value) || value < least)) throw new Error(`${name} must be a whole number of at least ${least}, got ${value}`);
   };

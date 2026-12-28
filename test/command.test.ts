@@ -203,6 +203,7 @@ describe("the command runtime", () => {
   it("rejects options that need the node runtime", async () => {
     await assert.rejects(loadConfig(write({ config: "deterministic: true," })), /deterministic needs the node runtime/);
     await assert.rejects(loadConfig(write({ config: `fixtures: { dir: "./f", walPending: 1 },` })), /walPending needs the node runtime/);
+    await assert.rejects(loadConfig(write({ config: `expect: { leftovers: { "*.tmp": { reason: "kept", goneAfterMinutes: 5 } } },` })), /goneAfterMinutes needs the node runtime/);
     await assert.rejects(loadConfig(write({ releases: `[{ id: "r1", schemaVersion: 1, module: "./x.mjs" }]` })), /has a module, but the command runtime/);
   });
 });

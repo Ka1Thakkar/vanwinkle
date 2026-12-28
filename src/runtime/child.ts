@@ -28,7 +28,7 @@ const result = (value: ChildResult) => writeResult(job.resultPath, JSON.stringif
 
 const { loadConfig, refusalFor } = await import("../config.ts");
 let collect: (() => CrashEvent[]) | undefined;
-const threads: { crash?: import("./threads.ts").ThreadSetup["crash"]; deterministic?: import("./determinism.ts").DeterminismOptions } = {};
+const threads: { crash?: import("./threads.ts").ThreadSetup["crash"]; deterministic?: import("./determinism.ts").DeterminismOptions; laterMs?: number } = {};
 if (job.crash) {
   const { installCrashInstrumentation } = await import("../crash/instrument.ts");
   const log = join(dirname(job.resultPath), "worker-events.jsonl");
@@ -46,12 +46,15 @@ const configured = loaded.config.releases.find((r) => r.id === job.releaseId);
 if (!configured) throw new Error(`Unknown release ${job.releaseId}`);
 const release = { ...configured, directory: job.directory };
 const runtime = loaded.config.runtime as Runtime;
-if (loaded.config.deterministic && job.op !== "seed") {
+if (job.laterMs) {
+  (await import("./determinism.ts")).moveClock(job.laterMs);
+  threads.laterMs = job.laterMs;
+} else if (loaded.config.deterministic && job.op !== "seed") {
   const { installDeterminism } = await import("./determinism.ts");
   threads.deterministic = typeof loaded.config.deterministic === "object" ? loaded.config.deterministic : {};
   installDeterminism(threads.deterministic);
 }
-if (threads.crash || threads.deterministic) (await import("./threads.ts")).instrumentWorkers(threads);
+if (threads.crash || threads.deterministic || threads.laterMs) (await import("./threads.ts")).instrumentWorkers(threads);
 const module = await import(pathToFileURL(job.modulePath).href);
 
 let handle: unknown;

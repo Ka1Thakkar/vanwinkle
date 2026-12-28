@@ -23,14 +23,24 @@ export function installDeterminism(options: DeterminismOptions = {}): void {
   crypto.randomUUID = randomUUID;
   if (globalThis.crypto) Object.defineProperty(globalThis.crypto, "randomUUID", { value: randomUUID, configurable: true });
   syncBuiltinESMExports();
-  // Date.now(), new Date() and Date() all give the frozen time; dates built from a value are untouched.
   const now = options.now ?? Date.UTC(2026, 0, 1);
+  setClock(() => now);
+}
+
+/** Moves the clock ahead of the real time, which files get theirs from. It keeps running. */
+export function moveClock(ms: number): void {
+  const real = Date.now.bind(Date);
+  setClock(() => real() + ms);
+}
+
+/** Date.now(), new Date() and Date() all give this time; dates built from a value are untouched. */
+function setClock(now: () => number): void {
   const RealDate = Date;
-  RealDate.now = () => now;
-  const frozen = new Proxy(RealDate, {
-    construct: (target, args, newTarget) => Reflect.construct(target, args.length ? args : [now], newTarget),
-    apply: () => new RealDate(now).toString(),
+  RealDate.now = now;
+  const patched = new Proxy(RealDate, {
+    construct: (target, args, newTarget) => Reflect.construct(target, args.length ? args : [now()], newTarget),
+    apply: () => new RealDate(now()).toString(),
   });
-  Object.defineProperty(RealDate.prototype, "constructor", { value: frozen, writable: true, configurable: true });
-  globalThis.Date = frozen;
+  Object.defineProperty(RealDate.prototype, "constructor", { value: patched, writable: true, configurable: true });
+  globalThis.Date = patched;
 }

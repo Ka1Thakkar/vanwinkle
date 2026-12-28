@@ -5,6 +5,7 @@ interface AppOptions {
   readonly refuseNewer?: boolean;
   readonly backup?: boolean;
   readonly backupOnce?: boolean;
+  readonly sweepAfter?: number;
   readonly dropPinned?: boolean;
   readonly doubleIds?: boolean;
   readonly freshSchema?: boolean;

@@ -5,6 +5,9 @@ finds.
 
 ## Unreleased
 
+- `expect.leftovers` names files that an interrupted upgrade leaves on purpose.
+  With `goneAfterMinutes`, vanwinkle moves the clock ahead and checks that the app
+  removes them.
 - A random id in the name of a leftover file is shown as `<uuid>` or `<hex>`, so
   one problem is one finding. Digits inside one were sometimes shown as `<pid>`.
 
