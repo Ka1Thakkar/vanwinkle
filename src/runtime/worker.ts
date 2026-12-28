@@ -2,7 +2,7 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { getEnvironmentData } from "node:worker_threads";
 import { installCrashInstrumentation } from "../crash/instrument.ts";
-import { installDeterminism } from "./determinism.ts";
+import { installDeterminism, moveClock } from "./determinism.ts";
 import type { ChildResult } from "./protocol.ts";
 import { instrumentWorkers, SETUP_KEY, type ThreadSetup } from "./threads.ts";
 
@@ -17,6 +17,7 @@ if (setup) {
       onEvent: (event) => append(log, `${JSON.stringify(event)}\n`),
     });
   }
-  if (setup.deterministic) installDeterminism(setup.deterministic);
+  if (setup.laterMs) moveClock(setup.laterMs);
+  else if (setup.deterministic) installDeterminism(setup.deterministic);
   instrumentWorkers(setup);
 }

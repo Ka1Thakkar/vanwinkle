@@ -21,6 +21,7 @@ export interface ThreadSetup {
     readonly log: string;
   };
   readonly deterministic?: DeterminismOptions;
+  readonly laterMs?: number;
 }
 
 export const SETUP_KEY = "vanwinkle:setup";

@@ -15,6 +15,8 @@ export interface ChildJob {
   /** With `use`: the file to make once the database is open, and the one to wait for before writing. */
   readonly hold?: { readonly ready: string; readonly go: string };
   readonly crash?: CrashMode;
+  /** How far ahead of the real time the release's clock runs. Replaces the frozen clock. */
+  readonly laterMs?: number;
   /** After seeding, die by SIGKILL without closing, leaving the journal as a killed app would. */
   readonly abandon?: boolean;
 }

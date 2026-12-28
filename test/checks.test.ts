@@ -9,13 +9,14 @@ const configs = join(import.meta.dirname, "subject/configs");
 const scratch: string[] = [];
 after(() => { for (const directory of scratch) rmSync(directory, { recursive: true, force: true }); });
 
-async function run(variant: string, checks?: CheckName[]): Promise<readonly Finding[]> {
+const run = async (variant: string, checks?: CheckName[]): Promise<readonly Finding[]> => (await runReport(variant, checks)).findings;
+
+async function runReport(variant: string, checks?: CheckName[]) {
   const fixturesDir = mkdtempSync(join(tmpdir(), `vanwinkle-${variant}-`));
   scratch.push(fixturesDir);
   const configPath = join(configs, `${variant}.config.ts`);
   await captureFixtures({ configPath, fixturesDir });
-  const report = await check({ configPath, fixturesDir, checks });
-  return report.findings;
+  return check({ configPath, fixturesDir, checks });
 }
 
 const failures = (findings: readonly Finding[], name?: CheckName) =>
@@ -73,6 +74,33 @@ describe("checks against the synthetic notes app", { concurrency: true }, () => 
     assert.ok(pileUp.length > 0, describeAll(findings));
     assert.deepEqual(failures(findings).filter((f) => !pileUp.includes(f)), [], describeAll(findings));
     assert.ok(!findings.some((f) => /drifted|not reached/.test(f.message)), describeAll(findings));
+  });
+
+  it("accepts leftover files that the app removes later, after checking that it does", async () => {
+    const report = await runReport("sweeps");
+    assert.deepEqual(report.findings, [], describeAll(report.findings));
+    const told = report.notes.filter((note) => /before-\*\.<uuid>\.tmp is left behind, and gone 61 minutes later \(another copy may be writing it\)/.test(note.message));
+    // Once per fixture that has something to upgrade, not once per crash point.
+    assert.deepEqual(told.map((note) => note.fixture), ["schema-1", "schema-2"]);
+  });
+
+  it("fails when leftover files are still there after the time the config gives", async () => {
+    const findings = await run("sweepslate", ["crash"]);
+    const still = failures(findings).filter((f) => /files left behind are still there when r3 opens the database 30 minutes later.*<uuid>\.tmp/.test(f.message));
+    assert.ok(still.length > 0, describeAll(findings));
+    assert.deepEqual(failures(findings).filter((f) => !still.includes(f)), [], describeAll(findings));
+  });
+
+  it("accepts leftover files for a reason alone, and says so", async () => {
+    const report = await runReport("keepsleftovers", ["crash"]);
+    assert.deepEqual(report.findings, [], describeAll(report.findings));
+    assert.ok(report.notes.some((note) => /is left behind, as expected \(removed by hand\)/.test(note.message)), JSON.stringify(report.notes));
+  });
+
+  it("says when an expected leftover file never appears, but only after a full run", async () => {
+    const unused = (notes: readonly { readonly message: string }[]) => notes.filter((note) => /no such file was left behind/.test(note.message)).length;
+    assert.equal(unused((await runReport("noleftovers")).notes), 1);
+    assert.equal(unused((await runReport("noleftovers", ["crash"])).notes), 0);
   });
 
   it("crash.maxPoints caps crash points, says so, and still catches an autocommit runner", async () => {
