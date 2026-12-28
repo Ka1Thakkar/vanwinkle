@@ -63,4 +63,47 @@ describe("cli", () => {
     assert.ok(existsSync(kept) && readdirSync(kept).some((step) => step.startsWith("golden")), readdirSync(kept).join(", "));
     if (index.length > 1) assert.match(index[1]!, /more failures not kept: raise --keep-limit/);
   });
+
+  it("stops at a misspelt option instead of quietly leaving its check out", () => {
+    const directory = appRepo({});
+    const config = join(directory, "vanwinkle.config.ts");
+    const good = readFileSync(config, "utf8");
+    const stopped = (from: string, to: string, ...messages: RegExp[]) => {
+      assert.ok(good.includes(from), from);
+      writeFileSync(config, good.replace(from, to));
+      const result = run(directory, "check");
+      assert.equal(result.status, 2, result.stdout);
+      assert.equal(result.stdout, "");
+      for (const message of messages) assert.match(result.stderr, message);
+    };
+    stopped("  fixtures: {", "  crash: { twoCopys: true, maxPoint: 5 }, expects: {},\n  fixtures: {",
+      /crash\.twoCopys is not an option; did you mean twoCopies\?/, /crash\.maxPoint is not an option; did you mean maxPoints\?/, /expects is not an option; did you mean expect\?/);
+    stopped("releases:", "relases:", /relases is not an option; did you mean releases\?/);
+    stopped("schemaVersion: version,", "schemaVersion: version, opensNewr: true,", /releases\[0\]\.opensNewr is not an option; did you mean opensNewer\?/);
+    stopped("  fixtures: {", '  expect: { leftovers: { "*.tmp": { reason: "kept", goneAfter: 5 } } },\n  fixtures: {', /expect\.leftovers\["\*\.tmp"\]\.goneAfter is not an option; known here: reason, goneAfterMinutes/);
+    stopped("    close:", "    prob: () => 1,\n    close:", /runtime\.prob is not an option; did you mean probe\?/);
+  });
+
+  it("takes any name where the names are the user's own", () => {
+    const directory = appRepo({});
+    const config = join(directory, "vanwinkle.config.ts");
+    writeFileSync(config, readFileSync(config, "utf8").replace("  fixtures: {", `  expect: { changes: { anything: "why" }, probe: { r1: "why" }, leftovers: { "a*": "why" } },
+  schema: { leftovers: { old_table: "why" } },
+  discover: { sources: [{ repo: ".", ref: "HEAD" }], pattern: /v(\\d+)/ },
+  fixtures: {`));
+    const result = run(directory, "fixtures", "capture");
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("says what is missing: the config, or a release's module", () => {
+    const directory = appRepo({});
+    const none = run(directory, "check", "--config", "other.config.ts");
+    assert.equal(none.status, 2);
+    assert.match(none.stderr, /There is no config file at .*other\.config\.ts\. Name yours with --config/);
+    execFileSync(process.execPath, [cli, "fixtures", "capture"], { cwd: directory });
+    rmSync(join(directory, "app.mjs"));
+    const result = run(directory, "check");
+    assert.equal(result.status, 2, result.stdout);
+    assert.match(result.stderr, /^vanwinkle: Release r\d: .*app\.mjs does not exist$/m);
+  });
 });

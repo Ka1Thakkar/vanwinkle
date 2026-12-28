@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { MigrationFormat } from "./migrations.ts";
+import { unknownOptions } from "./options.ts";
 import type { GitSource } from "./materialize.ts";
 import type { DiscoverConfig } from "./releases.ts";
 import type { SynthesisOptions } from "./synthesize.ts";
@@ -366,8 +367,13 @@ export async function loadConfig(path: string): Promise<LoadedConfig> {
 
 /** Imports a config file without requiring releases (for discovery). */
 export async function importConfig(absolute: string): Promise<Config> {
+  if (!existsSync(absolute)) {
+    throw new Error(`There is no config file at ${absolute}. Name yours with --config, or start from the example at https://github.com/Ka1Thakkar/vanwinkle#usage`);
+  }
   const imported = (await import(pathToFileURL(absolute).href)) as { default?: Config };
   const config = imported.default;
+  const unknown = unknownOptions(config);
+  if (unknown.length) throw new Error(`${absolute}:\n${unknown.map((line) => `  ${line}`).join("\n")}`);
   if (!config || !Array.isArray(config.releases)) {
     throw new Error(`${absolute} must export default defineConfig({ releases: [...], ... })`);
   }
@@ -404,6 +410,7 @@ async function prepare(loaded: LoadedConfig, release: Release): Promise<Prepared
   const { runtime } = loaded.config;
   if (release.module) {
     const module = resolve(loaded.directory, release.module);
+    if (!existsSync(module)) throw new Error(`Release ${release.id}: ${module} does not exist`);
     return { module, directory: dirname(module) };
   }
   if (!release.source) {

@@ -3,6 +3,12 @@
 Until 1.0, a minor version may change the config, the reports or what a check
 finds.
 
+## Unreleased
+
+- An option vanwinkle does not know is now an error that names the closest one. It
+  used to be ignored, so a misspelt option could turn a check off unnoticed.
+- A missing config file or release module stops the run and says so.
+
 ## 0.4.0
 
 - `expect.leftovers` names files that an interrupted upgrade leaves on purpose.
