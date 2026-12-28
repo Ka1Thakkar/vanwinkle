@@ -108,6 +108,7 @@ runs:
         INPUT_JOBS: ${{ inputs.jobs }}
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_KEEP: ${{ inputs.keep-failures }}
+        VANWINKLE_ARTIFACT: ${{ inputs.artifact-name }}
         CLI: ${{ github.action_path }}/src/cli.ts
       run: |
         out="$RUNNER_TEMP/vanwinkle"

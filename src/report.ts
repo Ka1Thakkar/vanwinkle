@@ -1,4 +1,5 @@
 import { PER_FIXTURE, type CheckName, type CheckReport, type ReportedFinding } from "./check.ts";
+import { PLAIN_REPRO, type Repro } from "./repro.ts";
 
 interface Group {
   readonly finding: ReportedFinding;
@@ -20,7 +21,20 @@ export function groupFindings(findings: readonly ReportedFinding[]): Group[] {
     Number(a.finding.severity === "warn") - Number(b.finding.severity === "warn") || a.finding.check.localeCompare(b.finding.check));
 }
 
-export function formatReport(report: CheckReport, options: { readonly color?: boolean; readonly repro?: boolean } = {}): string {
+export interface ReportOptions {
+  /** Warnings fail the run too. */
+  readonly strict?: boolean;
+  /** How to run a finding again. Default `vanwinkle explain <id>`. */
+  readonly repro?: Repro;
+}
+
+/** Whether a finding makes the run fail. */
+const fatal = (finding: ReportedFinding, strict = false) => finding.severity === "fail" || strict;
+
+/** The command that runs a finding again. A problem with the fixtures themselves has none. */
+const reproOf = (finding: ReportedFinding, repro: Repro = PLAIN_REPRO) => (finding.check === "fixtures" ? undefined : repro.command(finding.id));
+
+export function formatReport(report: CheckReport, options: Omit<ReportOptions, "repro"> & { readonly color?: boolean; readonly repro?: Repro | false } = {}): string {
   const paint = (code: number, text: string) => (options.color ? `\u001b[${code}m${text}\u001b[0m` : text);
   const lines = [
     `vanwinkle check · ${report.subject} · target ${report.target} · ${report.fixtures.length} fixtures (${report.fixtures.join(", ")})`,
@@ -29,7 +43,7 @@ export function formatReport(report: CheckReport, options: { readonly color?: bo
   ];
   const groups = groupFindings(report.findings);
   for (const { finding, points } of groups) {
-    const badge = finding.severity === "fail" ? paint(31, "✗ fail") : paint(33, "! warn");
+    const badge = finding.severity === "fail" ? paint(31, "✗ fail") : options.strict ? paint(31, "✗ warn") : paint(33, "! warn");
     const [first, ...rest] = finding.message.split("\n");
     lines.push(`${badge}  ${finding.check} · ${finding.fixture}  ${first}`);
     for (const line of rest) lines.push(`        ${line}`);
@@ -37,12 +51,13 @@ export function formatReport(report: CheckReport, options: { readonly color?: bo
       const shown = points.slice(0, 3).join("; ");
       lines.push(`        at ${points.length} crash point${points.length === 1 ? "" : "s"}: ${shown}${points.length > 3 ? "; ..." : ""}`);
     }
-    if (finding.severity === "fail" && finding.check !== "fixtures" && options.repro !== false) lines.push(`        repro: vanwinkle explain ${finding.id}`);
+    const repro = fatal(finding, options.strict) && options.repro !== false ? reproOf(finding, options.repro) : undefined;
+    if (repro) lines.push(`        repro: ${repro}`);
   }
   const fails = report.findings.filter((f) => f.severity === "fail").length;
   const warns = report.findings.length - fails;
   lines.push(groups.length ? "" : report.untested.length ? paint(33, "! no failures, but some checks could not run") : paint(32, "✓ every check passed"));
-  lines.push(`${fails} failures, ${warns} warnings${report.untested.length ? `, ${report.untested.length} checks not run` : ""}`);
+  lines.push(`${fails} failures, ${warns} warnings${options.strict && warns ? " (warnings fail too, with strict)" : ""}${report.untested.length ? `, ${report.untested.length} checks not run` : ""}`);
   for (const reason of reasons(report)) lines.push(`  not run: ${reason}`);
   for (const line of notes(report)) lines.push(`  note: ${line}`);
   return lines.join("\n");
@@ -74,7 +89,7 @@ interface TestCase {
   readonly findings: ReportedFinding[];
 }
 
-export function formatJUnit(report: CheckReport, options: { readonly strict?: boolean } = {}): string {
+export function formatJUnit(report: CheckReport, options: ReportOptions = {}): string {
   const cases = new Map<string, TestCase>();
   const add = (suite: string, name: string) => {
     const key = `${suite}\u0000${name}`;
@@ -90,7 +105,7 @@ export function formatJUnit(report: CheckReport, options: { readonly strict?: bo
   const suites = new Map<string, TestCase[]>();
   for (const testCase of cases.values()) suites.set(testCase.suite, [...(suites.get(testCase.suite) ?? []), testCase]);
   const failing = (testCase: TestCase) =>
-    testCase.findings.some((f) => f.severity === "fail" || options.strict);
+    testCase.findings.some((f) => fatal(f, options.strict));
   const seconds = (report.stats.durationMs / 1000).toFixed(3);
   const total = cases.size;
   const failed = [...cases.values()].filter(failing).length;
@@ -112,7 +127,7 @@ export function formatJUnit(report: CheckReport, options: { readonly strict?: bo
       lines.push(`${open}>`);
       const describe = (severity: "fail" | "warn") => groupFindings(testCase.findings.filter((f) => f.severity === severity)).map(({ finding, points }) =>
         [finding.message, ...(points.length ? [`at ${points.length} crash point${points.length === 1 ? "" : "s"}: ${points.join("; ")}`] : []),
-          ...(finding.check !== "fixtures" ? [`repro: vanwinkle explain ${finding.id}`] : [])].join("\n"));
+          ...(finding.check !== "fixtures" ? [`repro: ${reproOf(finding, options.repro)}`] : [])].join("\n"));
       const fails = describe("fail");
       const warns = describe("warn");
       const asFailures = options.strict ? [...fails, ...warns] : fails;
@@ -150,22 +165,29 @@ function notes(report: CheckReport): string[] {
 /** Room for the details lists: GitHub rejects a job summary over 1 MiB. */
 const SUMMARY_GROUPS = 50;
 
+export interface KeptDatabases {
+  /** One directory per failure, by name. */
+  readonly directories: readonly string[];
+  /** The CI artifact they are uploaded in. */
+  readonly artifact?: string;
+}
+
 /**
  * Markdown for a GitHub job summary: a headline, a fixture × check matrix,
- * then each failure once with its crash points and repro command, and the
- * warnings folded away.
+ * then each problem that fails the run once, with its crash points and repro
+ * command, and the warnings that do not folded away.
  */
-export function formatMarkdown(report: CheckReport, options: { readonly strict?: boolean } = {}): string {
+export function formatMarkdown(report: CheckReport, options: ReportOptions & { /** Where the databases of failures were kept. */ readonly kept?: KeptDatabases } = {}): string {
   const { passed, summary } = jsonReport(report, options);
   const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const lines = [
-    `## vanwinkle: ${passed ? "✅ passed" : "❌ failed"} · ${plural(summary.failures, "failure")}, ${plural(summary.warnings, "warning")}${options.strict && summary.warnings ? " (strict)" : ""}`,
+    `## vanwinkle: ${passed ? "✅ passed" : "❌ failed"} · ${plural(summary.failures, "failure")}, ${plural(summary.warnings, "warning")}${options.strict && summary.warnings ? " (warnings fail too, with strict)" : ""}`,
     "",
     `${code(report.subject)} → target ${code(report.target)} · ${plural(report.fixtures.length, "fixture")} · ${report.stats.releaseRuns} release runs · ${report.stats.crashPoints} crash points · ${(report.stats.durationMs / 1000).toFixed(1)} s`,
     "",
   ];
   const cell = (findings: readonly ReportedFinding[]) =>
-    findings.some((f) => f.severity === "fail") ? "❌" : findings.length ? "⚠️" : "✅";
+    findings.some((f) => fatal(f, options.strict)) ? "❌" : findings.length ? "⚠️" : "✅";
   const matching = (check: string, fixture?: string) =>
     report.findings.filter((f) => f.check === check && (fixture === undefined || f.fixture === fixture));
   const columns = report.checks.filter((name) => PER_FIXTURE.includes(name));
@@ -183,20 +205,27 @@ export function formatMarkdown(report: CheckReport, options: { readonly strict?:
   if (whole.length) lines.push(whole.join(" · "), "");
 
   const groups = groupFindings(report.findings);
-  const section = (severity: "fail" | "warn") => {
-    const chosen = groups.filter((group) => group.finding.severity === severity);
+  const section = (failing: boolean) => {
+    const chosen = groups.filter((group) => fatal(group.finding, options.strict) === failing);
     const items = chosen.slice(0, SUMMARY_GROUPS).map(({ finding, points }) => {
       const [first, ...rest] = finding.message.split("\n");
       const where = points.length ? ` at ${plural(points.length, "crash point")}: ${points.slice(0, 3).map(md).join("; ")}${points.length > 3 ? "; …" : ""}` : "";
-      const repro = finding.severity === "fail" && finding.check !== "fixtures" ? ` · repro: ${code(`vanwinkle explain ${finding.id}`)}` : "";
-      return [`- **${md(finding.check)} · ${md(finding.fixture)}** ${md(first!)}${where}${repro}`, ...rest.map((line) => `  ${md(line)}`)].join("\n");
+      const repro = failing ? reproOf(finding, options.repro) : undefined;
+      return [`- **${md(finding.check)} · ${md(finding.fixture)}** ${md(first!)}${where}${repro ? ` · repro: ${code(repro)}` : ""}`, ...rest.map((line) => `  ${md(line)}`)].join("\n");
     });
     if (chosen.length > SUMMARY_GROUPS) items.push(`- … and ${chosen.length - SUMMARY_GROUPS} more; see the JSON or JUnit report.`);
     return items;
   };
-  const fails = section("fail");
+  const fails = section(true);
   if (fails.length) lines.push("### Failures", "", ...fails, "");
-  const warns = section("warn");
+  if (options.repro?.setup && groups.some(({ finding }) => fatal(finding, options.strict) && finding.check !== "fixtures")) {
+    lines.push("### Run one again", "", "With the same commit checked out and Node 24 or later, run this once in the repository. Then paste a repro command from above.", "", "```sh", options.repro.setup, "```", "");
+  }
+  if (options.kept?.directories.length) {
+    const { directories, artifact } = options.kept;
+    lines.push(`The databases of ${plural(directories.length, "failure")}, from before the upgrade to after it, are ${artifact ? `in this run's ${code(artifact)} artifact, under ${code("failures/")}` : "kept"}: ${directories.map(code).join(", ")}.`, "");
+  }
+  const warns = section(false);
   if (warns.length) lines.push("<details><summary>Warnings</summary>", "", ...warns, "", "</details>", "");
   return `${lines.join("\n")}\n`;
 }

@@ -7,6 +7,11 @@ finds.
 
 - An option vanwinkle does not know is now an error that names the closest one. It
   used to be ignored, so a misspelt option could turn a check off unnoticed.
+- With `strict`, warnings that fail the run are listed as failures, with a repro
+  command and their databases kept.
+- Repro commands work when pasted: they start vanwinkle the way it was started, with
+  the same config. In the Action, the summary says how to fetch the version it ran.
+- The job summary names the databases that were uploaded.
 - A missing config file or release module stops the run and says so.
 
 ## 0.4.0
