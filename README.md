@@ -568,8 +568,9 @@ databases are deleted as usual unless you pass `--keep-private`.
     config: vanwinkle.config.ts
 ```
 
-The job summary shows a fixture × check matrix, then each failure with its
-`repro:` command. When a run fails, the JSON and JUnit reports and the
+The job summary shows a fixture × check matrix, then each failure with a
+`repro:` command, and how to get vanwinkle to run it on your machine. When a run
+fails, the JSON and JUnit reports and the
 databases of up to five distinct failures are uploaded as an artifact.
 `captured` databases are private by default, and copies of private databases
 are never uploaded. A config can import `vanwinkle` without installing it.
@@ -582,7 +583,7 @@ Commit your fixtures: the Action checks them, it does not capture them.
 | `checks` | every check | comma-separated subset |
 | `fixtures` | from the config | fixtures directory |
 | `jobs` | CPUs − 1 | parallel processes |
-| `strict` | `false` | fail on warnings too |
+| `strict` | `false` | fail on warnings too, and report them as failures |
 | `keep-failures` | `5` | how many failures' databases to upload; `0` for none |
 | `artifact-name` | `vanwinkle` | set it per job in a matrix |
 | `retention-days` | `7` | |

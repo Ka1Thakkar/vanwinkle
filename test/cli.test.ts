@@ -64,6 +64,20 @@ describe("cli", () => {
     if (index.length > 1) assert.match(index[1]!, /more failures not kept: raise --keep-limit/);
   });
 
+  it("keeps databases of warnings that fail a strict run, and prints a command that finds one again", () => {
+    const directory = appRepo({ backupOnce: true });
+    execFileSync(process.execPath, [cli, "fixtures", "capture"], { cwd: directory });
+    const result = run(directory, "check", "--checks", "crash", "--strict", "--keep-failures", "failures", "--keep-limit", "1", "--summary", "summary.md", "--config", "vanwinkle.config.ts");
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /^0 failures, \d+ warnings? \(warnings fail too, with strict\)$/m);
+    assert.match(readFileSync(join(directory, "failures/index.txt"), "utf8"), /^crash\/schema-\d\/\d+ {2}reproduced {2}/);
+    assert.match(readFileSync(join(directory, "summary.md"), "utf8"), /The databases of 1 failure[^\n]*`crash__schema-\d__\d+`/);
+    const command = /repro: (.*)$/m.exec(result.stdout)![1]!;
+    assert.match(command, /^node \S+cli\.ts explain crash\/\S+ --config vanwinkle\.config\.ts$/);
+    const again = spawnSync("/bin/sh", ["-c", command], { cwd: directory, encoding: "utf8" });
+    assert.match(again.stdout, /^Reproduced crash\//m, again.stderr);
+  });
+
   it("stops at a misspelt option instead of quietly leaving its check out", () => {
     const directory = appRepo({});
     const config = join(directory, "vanwinkle.config.ts");

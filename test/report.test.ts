@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { formatJUnit, formatMarkdown, jsonReport, type CheckReport } from "../src/index.ts";
+import { formatJUnit, formatMarkdown, formatReport, jsonReport, type CheckReport } from "../src/index.ts";
+import { reproFor } from "../src/repro.ts";
 
 const report = (findings: CheckReport["findings"], untested: CheckReport["untested"] = []): CheckReport => ({
   subject: "notes",
@@ -57,9 +58,50 @@ describe("reports", () => {
     assert.match(text, /repro: `vanwinkle explain crash\/schema-1\/2`/);
     assert.match(text, /<details><summary>Warnings<\/summary>[^]*files left behind/);
     assert.ok(!text.includes("<script>") && !text.includes("|x|"), text);
-    assert.match(formatMarkdown(report([warning]), { strict: true }), /❌ failed · 0 failures, 1 warning \(strict\)/);
+    assert.match(formatMarkdown(report([warning]), { strict: true }), /❌ failed · 0 failures, 1 warning \(warnings fail too, with strict\)/);
     assert.match(formatMarkdown(report([broken], [{ check: "retreat", fixture: "target", reason: "no upgraded database to test" }])), /retreat \(target\) –/);
     assert.match(text, /– not run: no upgraded database to test\./);
     assert.match(formatMarkdown(report([])), /✅ passed · 0 failures, 0 warnings/);
+  });
+
+  it("with strict, shows warnings as what failed the run, with a repro command", () => {
+    const text = formatMarkdown(report([warning]), { strict: true });
+    assert.match(text, /\| schema-2 \| ✅ \| ❌ \|/);
+    assert.match(text, /### Failures\n\n- \*\*crash · schema-2\*\*[^\n]*files left behind[^\n]*repro: `vanwinkle explain crash\/schema-2\/1`/);
+    assert.ok(!text.includes("<details>"), text);
+    assert.match(formatReport(report([warning]), { strict: true }), /✗ warn {2}crash[^]*repro: vanwinkle explain crash\/schema-2\/1/);
+    assert.ok(!formatReport(report([warning])).includes("repro:"));
+  });
+
+  it("says once how to get vanwinkle, and where the databases are", () => {
+    const repro = { setup: "git clone it", command: (id: string) => `node it explain ${id}` };
+    const text = formatMarkdown(report([failure]), { repro, kept: { directories: ["crash__schema-1__2"], artifact: "reports" } });
+    assert.match(text, /repro: `node it explain crash\/schema-1\/2`/);
+    assert.match(text, /```sh\ngit clone it\n```/);
+    assert.match(text, /databases of 1 failure[^\n]*`reports` artifact, under `failures\/`: `crash__schema-1__2`/);
+    const passed = formatMarkdown(report([warning]), { repro, kept: { directories: [] } });
+    assert.ok(!passed.includes("git clone") && !passed.includes("databases of"), passed);
+  });
+});
+
+describe("repro commands", () => {
+  const options = { config: "tests/up grades/vanwinkle.config.mjs", fixtures: undefined };
+
+  it("fetch the version the Action ran, for readers who do not have it", () => {
+    const script = "/home/runner/work/_actions/someone/vanwinkle/v9.9/src/cli.ts";
+    const workspace = "/home/runner/work/app/app";
+    const { setup, command } = reproFor({ script, cwd: workspace, workspace, options });
+    assert.equal(setup, "git clone https://github.com/someone/vanwinkle.git ../vanwinkle\ngit -C ../vanwinkle checkout v9.9\nnpm ci --omit=dev --prefix ../vanwinkle");
+    assert.equal(command("crash/schema-1/2"), "node ../vanwinkle/src/cli.ts explain crash/schema-1/2 --config 'tests/up grades/vanwinkle.config.mjs'");
+    const nested = reproFor({ script, cwd: `${workspace}/packages/db`, workspace, options: {} });
+    assert.match(nested.setup!, /\ncd packages\/db$/);
+    assert.equal(nested.command("upgrade/a"), "node ../../../vanwinkle/src/cli.ts explain upgrade/a");
+  });
+
+  it("start vanwinkle the way it was started", () => {
+    const from = (script: string) => reproFor({ script, cwd: "/home/me/app", options: { fixtures: "f" } });
+    assert.equal(from("/home/me/vanwinkle/src/cli.ts").command("upgrade/a"), "node ../vanwinkle/src/cli.ts explain upgrade/a --fixtures f");
+    assert.equal(from("/home/me/app/node_modules/.bin/vanwinkle").command("upgrade/it's"), "vanwinkle explain 'upgrade/it'\\''s' --fixtures f");
+    assert.equal(from("/v/src/cli.ts").setup, undefined);
   });
 });
