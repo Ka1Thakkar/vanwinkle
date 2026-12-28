@@ -1,5 +1,6 @@
 /** Leftover files that the config expects, and whether the app really removes them later. */
 import { describe, fileNames, open, steadyName, type CheckName, type Context } from "./context.ts";
+import type { Problem } from "./problems.ts";
 import type { UpgradeSubject } from "./subjects.ts";
 
 interface Expected {
@@ -32,7 +33,7 @@ export function undeclared(context: Context, names: readonly string[]): string[]
  */
 export async function unexpectedLeftovers(
   context: Context, check: CheckName, fixture: UpgradeSubject, directory: string, names: readonly string[],
-  { added, fail }: { /** The files `directory` has and a normal upgrade does not. */ readonly added: () => string[]; readonly fail: (message: string) => void },
+  { added, fail }: { /** The files `directory` has and a normal upgrade does not. */ readonly added: () => string[]; readonly fail: (message: string, problem?: Problem) => void },
 ): Promise<string[]> {
   const { target } = context.loaded;
   const entries = expected(context)
@@ -55,7 +56,7 @@ export async function unexpectedLeftovers(
       continue;
     }
     const still = added().filter((name) => matches.test(steadyName(context, name)));
-    if (still.length) fail(`files left behind are still there when ${target.id} opens the database ${goneAfterMinutes} minutes later, though expect.leftovers says they go: ${fileNames(context, still, fixture.private)}`);
+    if (still.length) fail(`files left behind are still there when ${target.id} opens the database ${goneAfterMinutes} minutes later, though expect.leftovers says they go: ${fileNames(context, still, fixture.private)}`, "files-stay");
     else note(`is left behind, and gone ${goneAfterMinutes} minutes later`);
   }
   return undeclared(context, names);

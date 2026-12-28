@@ -1,4 +1,5 @@
 import { PER_FIXTURE, type CheckName, type CheckReport, type ReportedFinding } from "./check.ts";
+import { helpFor, meaning } from "./problems.ts";
 import { PLAIN_REPRO, type Repro } from "./repro.ts";
 
 interface Group {
@@ -21,6 +22,56 @@ export function groupFindings(findings: readonly ReportedFinding[]): Group[] {
     Number(a.finding.severity === "warn") - Number(b.finding.severity === "warn") || a.finding.check.localeCompare(b.finding.check));
 }
 
+/** One thing that is wrong, however many fixtures and points show it. */
+interface Shown {
+  /** The first finding, for its check, severity and repro command. */
+  readonly finding: ReportedFinding;
+  /** What it means for a user. Undefined when it is not a known kind of problem. */
+  readonly meaning?: string;
+  readonly fixtures: readonly string[];
+  readonly details: readonly { readonly message: string; readonly fixtures: readonly string[]; readonly points: number; readonly examples: readonly string[] }[];
+}
+
+/** Text about a fixture without its own schema version, as in `backup.schema-3.sqlite`. */
+const withoutVersion = (text: string, fixture: string): string => {
+  const own = /^schema-\d+/.exec(fixture)?.[0];
+  return own ? text.replace(new RegExp(`${own}(?!\\d)`, "g"), "schema-N") : text;
+};
+
+const by = <T>(items: readonly T[], key: (item: T) => string): T[][] => [...Map.groupBy(items, key).values()];
+const distinct = (texts: readonly string[]) => [...new Set(texts)];
+
+/**
+ * Findings by problem, and within one by message. Messages that differ only
+ * in the schema version of their fixture count as the same.
+ */
+function problemsIn(findings: readonly ReportedFinding[]): Shown[] {
+  const general = ({ finding }: Group) => withoutVersion(finding.message, finding.fixture);
+  const problems = by(groupFindings(findings), (group) => [group.finding.severity, group.finding.check, meaning(group.finding) ?? general(group)].join("\u0000"));
+  return problems.map((groups) => ({
+    finding: groups[0]!.finding,
+    meaning: meaning(groups[0]!.finding),
+    fixtures: distinct(groups.map(({ finding }) => finding.fixture)),
+    details: by(groups, general).map((same) => {
+      const messages = distinct(same.map(({ finding }) => finding.message));
+      const points = same.flatMap((group) => group.points.map((point) => (messages.length > 1 ? withoutVersion(point, group.finding.fixture) : point)));
+      return {
+        message: messages.length > 1 ? general(same[0]!) : messages[0]!,
+        fixtures: distinct(same.map(({ finding }) => finding.fixture)),
+        points: points.length,
+        examples: distinct(points).slice(0, 3),
+      };
+    }),
+  }));
+}
+
+/** Details shown per problem. The JSON and JUnit reports have them all. */
+const DETAILS = 6;
+
+/** "at 7 points, such as #1 ...; #2 ..." */
+const whereText = ({ points, examples }: Shown["details"][number], show = (text: string) => text): string =>
+  `at ${points} point${points === 1 ? "" : "s"}${points > examples.length ? ", such as" : ":"} ${examples.map(show).join("; ")}`;
+
 export interface ReportOptions {
   /** Warnings fail the run too. */
   readonly strict?: boolean;
@@ -41,22 +92,23 @@ export function formatReport(report: CheckReport, options: Omit<ReportOptions, "
     `  ${report.stats.releaseRuns} release runs, ${report.stats.crashPoints} crash points, ${report.stats.distinctCrashStates} distinct crash states`,
     "",
   ];
-  const groups = groupFindings(report.findings);
-  for (const { finding, points } of groups) {
+  const problems = problemsIn(report.findings);
+  for (const { finding, meaning, fixtures, details } of problems) {
     const badge = finding.severity === "fail" ? paint(31, "✗ fail") : options.strict ? paint(31, "✗ warn") : paint(33, "! warn");
-    const [first, ...rest] = finding.message.split("\n");
-    lines.push(`${badge}  ${finding.check} · ${finding.fixture}  ${first}`);
-    for (const line of rest) lines.push(`        ${line}`);
-    if (points.length) {
-      const shown = points.slice(0, 3).join("; ");
-      lines.push(`        at ${points.length} crash point${points.length === 1 ? "" : "s"}: ${shown}${points.length > 3 ? "; ..." : ""}`);
+    lines.push(`${badge}  ${finding.check} · ${fixtures.join(", ")}${meaning ? `  ${meaning}` : ""}`);
+    for (const detail of details.slice(0, DETAILS)) {
+      const about = detail.fixtures.length < fixtures.length ? `${detail.fixtures.join(", ")}: ` : "";
+      for (const line of `${about}${detail.message}`.split("\n")) lines.push(`        ${line}`);
+      if (detail.points) lines.push(`          ${whereText(detail)}`);
     }
+    if (details.length > DETAILS) lines.push(`        and ${details.length - DETAILS} more like these; see --json`);
     const repro = fatal(finding, options.strict) && options.repro !== false ? reproOf(finding, options.repro) : undefined;
     if (repro) lines.push(`        repro: ${repro}`);
+    if (repro && meaning) lines.push(`        help:  ${helpFor(finding.check)}`);
   }
   const fails = report.findings.filter((f) => f.severity === "fail").length;
   const warns = report.findings.length - fails;
-  lines.push(groups.length ? "" : report.untested.length ? paint(33, "! no failures, but some checks could not run") : paint(32, "✓ every check passed"));
+  lines.push(problems.length ? "" : report.untested.length ? paint(33, "! no failures, but some checks could not run") : paint(32, "✓ every check passed"));
   lines.push(`${fails} failures, ${warns} warnings${options.strict && warns ? " (warnings fail too, with strict)" : ""}${report.untested.length ? `, ${report.untested.length} checks not run` : ""}`);
   for (const reason of reasons(report)) lines.push(`  not run: ${reason}`);
   for (const line of notes(report)) lines.push(`  note: ${line}`);
@@ -126,7 +178,7 @@ export function formatJUnit(report: CheckReport, options: ReportOptions = {}): s
       }
       lines.push(`${open}>`);
       const describe = (severity: "fail" | "warn") => groupFindings(testCase.findings.filter((f) => f.severity === severity)).map(({ finding, points }) =>
-        [finding.message, ...(points.length ? [`at ${points.length} crash point${points.length === 1 ? "" : "s"}: ${points.join("; ")}`] : []),
+        [...(meaning(finding) ? [meaning(finding)!] : []), finding.message, ...(points.length ? [`at ${points.length} crash point${points.length === 1 ? "" : "s"}: ${points.join("; ")}`] : []),
           ...(finding.check !== "fixtures" ? [`repro: ${reproOf(finding, options.repro)}`] : [])].join("\n"));
       const fails = describe("fail");
       const warns = describe("warn");
@@ -163,7 +215,7 @@ function notes(report: CheckReport): string[] {
 }
 
 /** Room for the details lists: GitHub rejects a job summary over 1 MiB. */
-const SUMMARY_GROUPS = 50;
+const SUMMARY_PROBLEMS = 50;
 
 export interface KeptDatabases {
   /** One directory per failure, by name. */
@@ -204,29 +256,41 @@ export function formatMarkdown(report: CheckReport, options: ReportOptions & { /
   const whole = report.checks.filter((name) => WHOLE_RUN[name]).map((name) => `${name} (${WHOLE_RUN[name]}) ${skipped(report, name, "target") ? "–" : cell(matching(name))}`);
   if (whole.length) lines.push(whole.join(" · "), "");
 
-  const groups = groupFindings(report.findings);
+  const problems = problemsIn(report.findings);
   const section = (failing: boolean) => {
-    const chosen = groups.filter((group) => fatal(group.finding, options.strict) === failing);
-    const items = chosen.slice(0, SUMMARY_GROUPS).map(({ finding, points }) => {
-      const [first, ...rest] = finding.message.split("\n");
-      const where = points.length ? ` at ${plural(points.length, "crash point")}: ${points.slice(0, 3).map(md).join("; ")}${points.length > 3 ? "; …" : ""}` : "";
+    const chosen = problems.filter(({ finding }) => fatal(finding, options.strict) === failing);
+    const items = chosen.slice(0, SUMMARY_PROBLEMS).map(({ finding, meaning, fixtures, details }) => {
       const repro = failing ? reproOf(finding, options.repro) : undefined;
-      return [`- **${md(finding.check)} · ${md(finding.fixture)}** ${md(first!)}${where}${repro ? ` · repro: ${code(repro)}` : ""}`, ...rest.map((line) => `  ${md(line)}`)].join("\n");
+      const help = meaning ? ` · [what to do](${helpFor(finding.check)})` : "";
+      return [
+        `**${md(meaning ?? `${finding.check}: a problem on ${fixtures.join(", ")}`)}**`,
+        "",
+        `${code(finding.check)} on ${fixtures.map(md).join(", ")}${help}`,
+        "",
+        ...details.slice(0, DETAILS).map((detail) => {
+          const about = detail.fixtures.length < fixtures.length ? `${detail.fixtures.map(md).join(", ")}: ` : "";
+          const [first, ...rest] = detail.message.split("\n");
+          return [`- ${about}${md(first!)}${detail.points ? ` (${whereText(detail, md)})` : ""}`, ...rest.map((line) => `  ${md(line)}`)].join("\n");
+        }),
+        ...(details.length > DETAILS ? [`- … and ${details.length - DETAILS} more like these; see the JSON or JUnit report.`] : []),
+        ...(repro ? ["", "```sh", repro.replace(/[`\r\n]/g, "'"), "```"] : []),
+        "",
+      ].join("\n");
     });
-    if (chosen.length > SUMMARY_GROUPS) items.push(`- … and ${chosen.length - SUMMARY_GROUPS} more; see the JSON or JUnit report.`);
+    if (chosen.length > SUMMARY_PROBLEMS) items.push(`… and ${chosen.length - SUMMARY_PROBLEMS} more; see the JSON or JUnit report.`, "");
     return items;
   };
   const fails = section(true);
-  if (fails.length) lines.push("### Failures", "", ...fails, "");
-  if (options.repro?.setup && groups.some(({ finding }) => fatal(finding, options.strict) && finding.check !== "fixtures")) {
-    lines.push("### Run one again", "", "With the same commit checked out and Node 24 or later, run this once in the repository. Then paste a repro command from above.", "", "```sh", options.repro.setup, "```", "");
+  if (fails.length) lines.push("### Failures", "", ...fails);
+  if (options.repro?.setup && problems.some(({ finding }) => fatal(finding, options.strict) && finding.check !== "fixtures")) {
+    lines.push("### Run one on your machine", "", "With the same commit checked out and Node 24 or later, run this once in the repository. Then paste a command from above.", "", "```sh", options.repro.setup, "```", "");
   }
   if (options.kept?.directories.length) {
     const { directories, artifact } = options.kept;
     lines.push(`The databases of ${plural(directories.length, "failure")}, from before the upgrade to after it, are ${artifact ? `in this run's ${code(artifact)} artifact, under ${code("failures/")}` : "kept"}: ${directories.map(code).join(", ")}.`, "");
   }
   const warns = section(false);
-  if (warns.length) lines.push("<details><summary>Warnings</summary>", "", ...warns, "", "</details>", "");
+  if (warns.length) lines.push("<details><summary>Warnings</summary>", "", ...warns, "</details>", "");
   return `${lines.join("\n")}\n`;
 }
 
