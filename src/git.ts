@@ -53,6 +53,17 @@ export function commitsTouching(repo: string, ref: string, path: string, firstPa
   });
 }
 
+/** Commits with a tag that matches `pattern` (a glob, such as `v*`), oldest first, once each. */
+export function taggedCommits(repo: string, pattern: string): (CommitInfo & { readonly tag: string })[] {
+  const names = git(repo, ["for-each-ref", "--sort=creatordate", "--format=%(refname:lstrip=2)", `refs/tags/${pattern}`]).toString().split("\n").filter(Boolean);
+  const found = new Map<string, CommitInfo & { readonly tag: string }>();
+  for (const tag of names) {
+    const info = commitInfo(repo, resolveCommit(repo, `refs/tags/${tag}`));
+    if (!found.has(info.commit)) found.set(info.commit, { ...info, tag });
+  }
+  return [...found.values()].sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
+}
+
 export function commitInfo(repo: string, commit: string): CommitInfo {
   const [hash, date, ...subject] = git(repo, ["show", "-s", "--format=%H%x09%cI%x09%s", commit]).toString().trim().split("\t");
   return { commit: hash!, date: date!, subject: subject.join("\t") };

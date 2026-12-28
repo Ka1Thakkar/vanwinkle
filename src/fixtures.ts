@@ -52,7 +52,7 @@ export function fixturesDirectory(loaded: LoadedConfig, override?: string): stri
 /** The release that writes the fixture for each schema version: the first one to ship it. */
 export function fixtureReleases(loaded: LoadedConfig): Release[] {
   const byVersion = new Map<number, Release>();
-  for (const release of loaded.config.releases) if (!byVersion.has(release.schemaVersion)) byVersion.set(release.schemaVersion, release);
+  for (const release of loaded.config.releases) if (!release.unreleased && !byVersion.has(release.schemaVersion)) byVersion.set(release.schemaVersion, release);
   return [...byVersion.values()];
 }
 

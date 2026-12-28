@@ -20,7 +20,9 @@ Usage:
                                 re-run one finding and keep its databases
   vanwinkle fixtures capture
   vanwinkle fixtures verify
-  vanwinkle releases discover   find releases in git history (config.discover)
+  vanwinkle releases discover [--check]
+                                find releases in git history (config.discover); --check only
+                                says whether the releases file misses a schema version
   vanwinkle releases build      build every release from git, to check they bundle
 
 Options:
@@ -40,6 +42,7 @@ Options:
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
+    check: { type: "boolean", default: false },
     config: { type: "string", default: "vanwinkle.config.ts" },
     fixtures: { type: "string" },
     checks: { type: "string" },
@@ -99,9 +102,14 @@ async function main(): Promise<number> {
   if (command === "releases" && sub === "discover") {
     const config = await importConfig(configPath);
     if (!config.discover) throw new Error("Add a discover section to the config first");
-    const result = discoverReleases(config.discover, dirname(configPath), config.migrations);
+    const result = discoverReleases(config.discover, dirname(configPath), config.migrations, { write: !values.check });
+    if (values.check) {
+      for (const problem of result.outdated) console.log(`✗ ${problem}`);
+      console.log(result.outdated.length ? "\nRun vanwinkle releases discover, then vanwinkle fixtures capture, and commit what changed." : `✓ ${result.path} covers every schema version`);
+      return result.outdated.length ? 1 : 0;
+    }
     for (const release of result.releases) {
-      console.log(`${String(release.schemaVersion).padStart(4)}  ${release.id.padEnd(20)} ${release.date.slice(0, 10)}  ${release.subject}`);
+      console.log(`${String(release.schemaVersion).padStart(4)}  ${release.id.padEnd(20)} ${release.date.slice(0, 10).padEnd(10)}  ${release.subject}`);
     }
     for (const line of result.skipped) console.log(`skipped: ${line}`);
     if (result.changes.length) console.log(`\nChanged since the last discovery:\n  ${result.changes.join("\n  ")}`);

@@ -138,6 +138,13 @@ export default defineConfig({
 });
 ```
 
+If you tag your releases, add `tags: "v*"` to `discover`. Then only tagged commits
+count: the first tag with each schema version, and the last one if the migrations
+were edited later. What never shipped is left out. The target becomes `ref`
+itself, looked up on every run, so with `ref: "HEAD"` CI tests the commit it runs
+on. Without `tags`, the target is the commit that `releases discover` last saw.
+Changes that are not committed are not tested.
+
 If a release reads files while it runs, such as a migrations folder, list them
 in `assets`: they are put next to the built module, in `release.directory`.
 
@@ -524,10 +531,13 @@ captured: [{
 `vanwinkle releases discover` writes `releases.json` for review. If a migration
 was edited after it was introduced, the last commit at that version becomes a
 release too, and `same-version` compares the two. Discovering again reports any
-change, and fails if history was rewritten under an existing fixture.
+change, and fails if history was rewritten under an existing fixture. With
+`--check` it writes nothing, and fails if the file misses a schema version or has
+the wrong one for the target.
 
 ```sh
 vanwinkle releases discover  # find releases in git history (config.discover)
+                             # --check: only say whether releases.json is out of date
 vanwinkle releases build     # build them all, to check they bundle
 vanwinkle fixtures capture   # one frozen fixture per schema version, written by that release
 vanwinkle fixtures verify    # hashes intact, no fixture missing
@@ -573,6 +583,7 @@ Commit your fixtures: the Action checks them, it does not capture them.
 | `keep-failures` | `5` | how many failures' databases to upload; `0` for none |
 | `artifact-name` | `vanwinkle` | set it per job in a matrix |
 | `retention-days` | `7` | |
+| `check-releases` | `false` | also run `releases discover --check` |
 | `cache` | `true` | cache releases built or checked out from git history |
 
 Outputs: `passed`, `failures`, `warnings`, `report` (JSON path) and `junit`
