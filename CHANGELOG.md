@@ -3,7 +3,7 @@
 Until 1.0, a minor version may change the config, the reports or what a check
 finds.
 
-## Unreleased
+## 0.4.0
 
 - `expect.leftovers` names files that an interrupted upgrade leaves on purpose.
   With `goneAfterMinutes`, vanwinkle moves the clock ahead and checks that the app
