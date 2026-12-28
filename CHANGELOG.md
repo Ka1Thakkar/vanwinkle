@@ -3,7 +3,7 @@
 Until 1.0, a minor version may change the config, the reports or what a check
 finds.
 
-## Unreleased
+## 0.3.0
 
 - A new check, `still-open`: an old release that has the database open during the
   upgrade and writes to it afterwards. Off by default; it needs `runtime.use`.
