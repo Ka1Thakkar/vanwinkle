@@ -113,6 +113,9 @@ export default defineConfig({
 });
 ```
 
+An option vanwinkle does not know stops the run, so a misspelt one cannot turn a
+check off unnoticed.
+
 ### Releases from git history
 
 Without release builds or tags, vanwinkle can find releases in git: for each
