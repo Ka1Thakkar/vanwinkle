@@ -81,7 +81,7 @@ vanwinkle is not on npm yet. In CI, use the [GitHub Action](#github-action),
 which needs no install. To run it yourself, clone it next to your app:
 
 ```sh
-git clone --branch v0.3.0 https://github.com/Ka1Thakkar/vanwinkle.git
+git clone --branch v0.4.0 https://github.com/Ka1Thakkar/vanwinkle.git
 cd vanwinkle && npm ci --omit=dev
 ```
 
@@ -560,7 +560,7 @@ databases are deleted as usual unless you pass `--keep-private`.
   with:
     fetch-depth: 0        # needed when releases are built from git history
 - run: npm ci             # if your config or releases import your dependencies
-- uses: Ka1Thakkar/vanwinkle@v0.3.0
+- uses: Ka1Thakkar/vanwinkle@v0.4.0
   with:
     config: vanwinkle.config.ts
 ```
