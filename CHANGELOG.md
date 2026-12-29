@@ -3,7 +3,7 @@
 Until 1.0, a minor version may change the config, the reports or what a check
 finds.
 
-## Unreleased
+## 0.5.0
 
 - An option vanwinkle does not know is now an error that names the closest one. It
   used to be ignored, so a misspelt option could turn a check off unnoticed.
