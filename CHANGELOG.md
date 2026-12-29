@@ -9,6 +9,9 @@ finds.
   used to be ignored, so a misspelt option could turn a check off unnoticed.
 - With `strict`, warnings that fail the run are listed as failures, with a repro
   command and their databases kept.
+- Reports start each problem with what it means for a user, show it once for all the
+  fixtures it affects, and link to what to do about it. Findings in the JSON report
+  have a new field for it, `problem`.
 - Repro commands work when pasted: they start vanwinkle the way it was started, with
   the same config. In the Action, the summary says how to fetch the version it ran.
 - The job summary names the databases that were uploaded.

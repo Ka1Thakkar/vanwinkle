@@ -4,6 +4,7 @@ import type { LoadedConfig, Release } from "./config.ts";
 import { stableLabel, type CrashEvent } from "./crash/instrument.ts";
 import { appFiles, compareSidecars, extraFiles, stateOf, UnreadableDatabase, type Scratch, type SidecarOptions } from "./files.ts";
 import { GENERATED_UUID } from "./runtime/determinism.ts";
+import type { Problem } from "./problems.ts";
 import type { ChildOutcome } from "./runtime/node.ts";
 import { runRelease, type RunOptions } from "./runtime/run.ts";
 import type { Engine } from "./sqlite/engines.ts";
@@ -19,6 +20,8 @@ export interface Finding {
   /** Fixture id, or `target` for checks on the target alone. */
   readonly fixture: string;
   readonly message: string;
+  /** What kind of problem it is, when it is a known one. */
+  readonly problem?: Problem;
   /** For findings of the crash, power-loss, disk-full, two-copies, still-open and read-only checks: where. */
   readonly point?: { readonly index: number; readonly label: string };
 }

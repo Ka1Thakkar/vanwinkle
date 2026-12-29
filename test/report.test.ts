@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { formatJUnit, formatMarkdown, formatReport, jsonReport, type CheckReport } from "../src/index.ts";
+import { readFileSync } from "node:fs";
+import { helpFor, meaning, type Problem } from "../src/problems.ts";
+import { CHECKS } from "../src/index.ts";
 import { reproFor } from "../src/repro.ts";
 
 const report = (findings: CheckReport["findings"], untested: CheckReport["untested"] = []): CheckReport => ({
@@ -55,7 +58,7 @@ describe("reports", () => {
     assert.match(text, /\| schema-1 \| ✅ \| ❌ \|/);
     assert.match(text, /\| schema-2 \| ❌ \| – \|/);
     assert.match(text, /retreat \(target\) ✅/);
-    assert.match(text, /repro: `vanwinkle explain crash\/schema-1\/2`/);
+    assert.match(text, /```sh\nvanwinkle explain crash\/schema-1\/2\n```/);
     assert.match(text, /<details><summary>Warnings<\/summary>[^]*files left behind/);
     assert.ok(!text.includes("<script>") && !text.includes("|x|"), text);
     assert.match(formatMarkdown(report([warning]), { strict: true }), /❌ failed · 0 failures, 1 warning \(warnings fail too, with strict\)/);
@@ -67,7 +70,7 @@ describe("reports", () => {
   it("with strict, shows warnings as what failed the run, with a repro command", () => {
     const text = formatMarkdown(report([warning]), { strict: true });
     assert.match(text, /\| schema-2 \| ✅ \| ❌ \|/);
-    assert.match(text, /### Failures\n\n- \*\*crash · schema-2\*\*[^\n]*files left behind[^\n]*repro: `vanwinkle explain crash\/schema-2\/1`/);
+    assert.match(text, /### Failures\n\n[^]*files left behind[^]*```sh\nvanwinkle explain crash\/schema-2\/1\n```/);
     assert.ok(!text.includes("<details>"), text);
     assert.match(formatReport(report([warning]), { strict: true }), /✗ warn {2}crash[^]*repro: vanwinkle explain crash\/schema-2\/1/);
     assert.ok(!formatReport(report([warning])).includes("repro:"));
@@ -76,11 +79,52 @@ describe("reports", () => {
   it("says once how to get vanwinkle, and where the databases are", () => {
     const repro = { setup: "git clone it", command: (id: string) => `node it explain ${id}` };
     const text = formatMarkdown(report([failure]), { repro, kept: { directories: ["crash__schema-1__2"], artifact: "reports" } });
-    assert.match(text, /repro: `node it explain crash\/schema-1\/2`/);
+    assert.match(text, /```sh\nnode it explain crash\/schema-1\/2\n```/);
     assert.match(text, /```sh\ngit clone it\n```/);
     assert.match(text, /databases of 1 failure[^\n]*`reports` artifact, under `failures\/`: `crash__schema-1__2`/);
     const passed = formatMarkdown(report([warning]), { repro, kept: { directories: [] } });
     assert.ok(!passed.includes("git clone") && !passed.includes("databases of"), passed);
+  });
+});
+
+describe("problems", () => {
+  const left = (fixture: string, index: number, message = `files left behind after recovery: backup.${fixture}.tmp`, problem: Problem = "files-left") =>
+    ({ id: `crash/${fixture}/${index}`, check: "crash", severity: "fail", fixture, message, problem, point: { index, label: `fs.rename backup.${fixture}.tmp` } }) as const;
+
+  it("are shown once, with what they mean and every fixture they affect", () => {
+    const findings = [left("schema-1", 3), left("schema-1", 4), left("schema-2", 5)];
+    for (const text of [formatReport(report(findings)), formatMarkdown(report(findings))]) {
+      assert.equal(text.split("If the app is killed while it upgrades the database, it leaves files behind.").length, 2, text);
+      assert.match(text, /crash`? (·|on) schema-1, schema-2/);
+      assert.equal(text.split("files left behind after recovery").length, 2, text);
+      assert.match(text, /backup\.schema-N\.tmp/);
+      assert.match(text, /at 3 points: \S*3 fs/);
+      assert.equal(text.split("explain crash/").length, 2, text);
+      assert.match(text, /vanwinkle#crash-fails/);
+    }
+    // Machines get every finding as it was.
+    assert.equal(jsonReport(report(findings)).findings.length, 3);
+    assert.match(formatJUnit(report(findings)), /backup\.schema-2\.tmp/);
+  });
+
+  it("keep apart what is different, and leave the text of one fixture alone", () => {
+    const text = formatReport(report([left("schema-1", 3), left("schema-2", 3, "files left behind after recovery: other.tmp"), left("schema-1", 6, "r3 cannot open it", "cannot-recover")]));
+    assert.match(text, /schema-1: files left behind after recovery: backup\.schema-1\.tmp/);
+    assert.match(text, /schema-2: files left behind after recovery: other\.tmp/);
+    assert.match(text, /it cannot open the database the next time\.\n +r3 cannot open it/);
+    assert.ok(!text.includes("schema-N"), text);
+    // schema-1 is not part of schema-10.
+    assert.match(formatReport(report([left("schema-1", 1, "from schema-10"), left("schema-2", 1, "from schema-10")])), /from schema-10/);
+  });
+
+  it("without a known kind stay as they are", () => {
+    assert.equal(meaning(failure), undefined);
+    assert.match(formatReport(report([failure])), /✗ fail {2}crash · schema-1\n +differs: "a"/);
+  });
+
+  it("of every check have a section in the README", () => {
+    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+    for (const check of CHECKS) assert.ok(readme.includes(`\n### ${helpFor(check).split("#")[1]!.replace(/-fails$/, " fails")}\n`), check);
   });
 });
 

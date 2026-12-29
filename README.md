@@ -556,6 +556,86 @@ crash point, then leaves every step's database (golden, crashed, recovered,
 and so on) in a temporary directory for you to open. Copies of private
 databases are deleted as usual unless you pass `--keep-private`.
 
+## When a check fails
+
+Start with the repro command from the report. It runs that one case again and keeps
+the database from every step, so you can open them and compare.
+
+### upgrade fails
+
+The new release cannot open an old database, or leaves it damaged or at the wrong
+schema version. Every user on that version is affected. The message is your app's
+own error. Look at the migrations after the fixture's schema version.
+
+### fresh-equivalence fails
+
+A migration and the code that creates a new database disagree, often about a default,
+an index or a constraint. Make them the same, in a new migration if the old one has
+shipped. For a table that is kept on purpose, use `schema.leftovers`.
+
+### same-version fails
+
+A migration was changed after a release with it had shipped. Users of that release
+never get the change. Put the old migration back and make the change in a new one.
+
+### preservation fails
+
+Rows or values differ after the upgrade, or your app reads them differently. If the
+migration means to do that, [say so in the config](#differences-you-intend).
+
+### reopen fails
+
+Work that should happen once happens on every start, or an upgrade leaves something
+the same release cannot open. Look at what runs outside the migrations.
+
+### path-independence fails
+
+A migration gives another result when it runs together with later ones. A common cause
+is a migration that uses today's code or constants, not those from when it was written.
+
+### retreat fails
+
+An older release opens a newer database. Compare the schema version first, before
+anything is written, and stop if it is newer. A release that shipped without this
+cannot be fixed. If it is safe with newer databases, set `opensNewer` on it.
+
+### crash fails
+
+The upgrade stopped partway and what it left cannot be finished. Usually a migration
+and the record that it ran are saved separately: put both in one transaction. For
+files that are left behind, remove old ones on the next start.
+
+### power-loss fails
+
+As with `crash`, but what was written last may be missing. Look for files that are
+renamed or relied on before they are synced, and at `PRAGMA synchronous`.
+
+### disk-full fails
+
+An error while writing was ignored, or what was half done stays in the way. Roll back
+on every error, and remove files that were only partly written.
+
+### two-copies fails
+
+Both copies decided to upgrade before either had the lock. Take the write lock first
+(`BEGIN IMMEDIATE`), and only then read the schema version.
+
+### still-open fails
+
+An older release wrote to a database that had been upgraded or replaced under it.
+Make sure only one version runs at a time, for example with a lock file. Do not
+replace the database file while another process may have it open.
+
+### read-only fails
+
+The app took a database it cannot write for a broken or new one. Tell the two apart,
+and leave the file alone when writing is refused.
+
+### sqlite-versions fails
+
+A migration uses something that SQLite version does not have, or that works differently
+there. Avoid it, or ship your own SQLite.
+
 ## GitHub Action
 
 ```yaml
@@ -568,8 +648,9 @@ databases are deleted as usual unless you pass `--keep-private`.
     config: vanwinkle.config.ts
 ```
 
-The job summary shows a fixture × check matrix, then each failure with a
-`repro:` command, and how to get vanwinkle to run it on your machine. When a run
+The job summary shows a fixture × check matrix, then each problem once: what it
+means for a user, the fixtures it affects, [what to do](#when-a-check-fails), and a
+command to run it again, with how to get vanwinkle on your machine. When a run
 fails, the JSON and JUnit reports and the
 databases of up to five distinct failures are uploaded as an artifact.
 `captured` databases are private by default, and copies of private databases

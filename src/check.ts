@@ -12,6 +12,7 @@ import { PowerLoss } from "./crash/power.ts";
 import { firstRefused, Gate, recorderLibrary, recorderRejected, Replay, Unrecorded, type Recording } from "./crash/writes.ts";
 import { capturedSubject, fixtureSubject, type UpgradeSubject } from "./subjects.ts";
 import { plainValue } from "./plain.ts";
+import type { Problem } from "./problems.ts";
 import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
 import { libraryRejected, prepareEngine, writtenBy, type Engine } from "./sqlite/engines.ts";
 import { chooseMeetings, patienceFor, readMeetings, spread, unrecorded } from "./meetings.ts";
@@ -207,7 +208,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   const { loaded, findings, enabled } = context;
   const target = loaded.target;
   const fixtureRelease = releaseById(loaded, fixture.release);
-  const fail = (check: CheckName, message: string) => findings.push({ check, severity: "fail", fixture: fixture.id, message });
+  const fail = (check: CheckName, problem: Problem | undefined, message: string) => findings.push({ check, severity: "fail", fixture: fixture.id, message, ...(problem ? { problem } : {}) });
   const why = (outcome: ChildOutcome) => describe(outcome, fixture.private);
 
   const base = context.scratch.directory(fixture.id);
@@ -217,10 +218,10 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   const golden = context.scratch.copy(base, "golden");
   const upgraded = await open(context, target, golden, { probe: true });
   if (upgraded.result.status !== "ok") {
-    fail("upgrade", `${target.id} failed on it: ${why(upgraded)}`);
+    fail("upgrade", "upgrade-fails", `${target.id} failed on it: ${why(upgraded)}`);
     return undefined;
   }
-  const after = stateOr(context, golden, (problem) => fail("upgrade", `after ${target.id} upgraded it, ${problem}`));
+  const after = stateOr(context, golden, (problem) => fail("upgrade", "unreadable", `after ${target.id} upgraded it, ${problem}`));
   if (!after) return undefined;
   const atBase = { directory: base, state: before };
   const atGolden = { directory: golden, state: after };
@@ -233,39 +234,39 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
     if (after.unchecked.length) warn(`integrity and invariants are only partly checked: the schema needs the app's own ${after.unchecked.join(", ")}`);
     if (after.version !== target.schemaVersion) {
       const { migrations } = loaded.config;
-      fail("upgrade", migrations
+      fail("upgrade", "wrong-version", migrations
         ? `${migrations.table} records schema version ${after.version} after upgrading, expected ${target.schemaVersion}; did ${migrations.name} skip a migration?`
         : `user_version is ${after.version} after upgrading, expected ${target.schemaVersion}`);
     }
-    for (const problem of healthProblems(after)) fail("upgrade", problem);
+    for (const problem of healthProblems(after)) fail("upgrade", "unhealthy", problem);
     // An invariant the fixture already breaks says nothing about the upgrade, unless the upgrade makes it worse.
     const already = new Map(invariantResults(context, base).map((result) => [result.name, result]));
     for (const result of invariantResults(context, golden)) {
       const was = already.get(result.name);
       const rows = (count: number, example: Row | undefined) => `${count} rows${fixture.private || !example ? "" : `, e.g. ${short(example)}`}`;
       if (result.error) {
-        fail("upgrade", `invariant "${result.name}" could not run: ${result.error}`);
+        fail("upgrade", undefined, `invariant "${result.name}" could not run: ${result.error}`);
         continue;
       }
       if (!result.rows.length) continue;
       const known = was?.rows ?? [];
       const added = newRows(known, result.rows);
       if (!added.length) warn(`invariant "${result.name}" fails for ${rows(result.rows.length, result.rows[0])}, but it already failed for ${known.length} rows before upgrading`);
-      else if (!known.length) fail("upgrade", `invariant "${result.name}" fails for ${rows(added.length, added[0])}`);
-      else fail("upgrade", `invariant "${result.name}" newly fails for ${rows(added.length, added[0])} (it failed for ${known.length} others before upgrading)`);
+      else if (!known.length) fail("upgrade", "invariant", `invariant "${result.name}" fails for ${rows(added.length, added[0])}`);
+      else fail("upgrade", "invariant", `invariant "${result.name}" newly fails for ${rows(added.length, added[0])} (it failed for ${known.length} others before upgrading)`);
     }
   }
 
   if (enabled.has("preservation")) {
     const changes = [...Object.keys(loaded.expect.changes), ...fixture.changes];
     for (const difference of differencesBetween(context, atBase, atGolden, { schema: false, volatile: volatile(context), ignore: changes, mayAppear: true })) {
-      fail("preservation", difference);
+      fail("preservation", "data-changed", difference);
     }
     const { runtime } = loaded.config;
     const hiddenSince = loaded.config.expect?.probe ?? {};
     if (!(fixtureRelease.id in hiddenSince) && (isCommandRuntime(runtime) ? runtime.command.probe : runtime.probe)) {
       const original = await open(context, fixtureRelease, context.scratch.copy(base, "probe"), { probe: true });
-      if (original.result.status !== "ok") fail("preservation", `${fixtureRelease.id} could not read its own fixture: ${why(original)}`);
+      if (original.result.status !== "ok") fail("preservation", undefined, `${fixtureRelease.id} could not read its own fixture: ${why(original)}`);
       else {
         const normalize = (output: unknown, release: Release) =>
           loaded.config.normalizeProbe ? plainValue(loaded.config.normalizeProbe(output, release), "normalizeProbe") : output;
@@ -276,10 +277,10 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
           const was = normalize(original.result.probe, fixtureRelease);
           const now = normalize(upgraded.result.probe, target);
           const at = firstDifference(was, now, [], subset);
-          if (at) fail("preservation", probeDifference(at, fixtureRelease.id, target.id, fixture.private ? names : undefined));
+          if (at) fail("preservation", "shown-differently", probeDifference(at, fixtureRelease.id, target.id, fixture.private ? names : undefined));
         } catch (error) {
           const { message } = error as Error;
-          fail("preservation", `comparing probe outputs failed: ${fixture.private ? `(message hidden: private data; digest ${digest(message)})` : message}`);
+          fail("preservation", undefined, `comparing probe outputs failed: ${fixture.private ? `(message hidden: private data; digest ${digest(message)})` : message}`);
         }
       }
     }
@@ -288,11 +289,11 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   if (enabled.has("reopen")) {
     const again = context.scratch.copy(golden, "reopen");
     const reopened = await open(context, target, again);
-    if (reopened.result.status !== "ok") fail("reopen", `${target.id} could not reopen its own upgrade: ${why(reopened)}`);
+    if (reopened.result.status !== "ok") fail("reopen", "reopen-fails", `${target.id} could not reopen its own upgrade: ${why(reopened)}`);
     else {
-      const now = stateOr(context, again, (problem) => fail("reopen", `after reopening, ${problem}`));
+      const now = stateOr(context, again, (problem) => fail("reopen", "reopen-changes", `after reopening, ${problem}`));
       for (const difference of now ? differencesBetween(context, atGolden, { directory: again, state: now }, { volatile: volatile(context) }) : []) {
-        fail("reopen", `reopening changed the database: ${difference}`);
+        fail("reopen", "reopen-changes", `reopening changed the database: ${difference}`);
       }
     }
   }
@@ -305,16 +306,16 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
       for (const step of [...steps, target]) {
         const outcome = await open(context, step, stepwise);
         if (outcome.result.status !== "ok") {
-          fail("path-independence", `stepping through ${step.id} failed: ${why(outcome)}`);
+          fail("path-independence", "step-fails", `stepping through ${step.id} failed: ${why(outcome)}`);
           broken = true;
           break;
         }
       }
       if (!broken) {
         const route = [fixture.release, ...steps.map((s) => s.id), target.id].join(" → ");
-        const now = stateOr(context, stepwise, (problem) => fail("path-independence", `after ${route}, ${problem}`));
+        const now = stateOr(context, stepwise, (problem) => fail("path-independence", "path-dependent", `after ${route}, ${problem}`));
         for (const difference of now ? differencesBetween(context, atGolden, { directory: stepwise, state: now }, acrossRuns(context)) : []) {
-          fail("path-independence", `${route} differs from ${fixture.release} → ${target.id}: ${difference}`);
+          fail("path-independence", "path-dependent", `${route} differs from ${fixture.release} → ${target.id}: ${difference}`);
         }
       }
     }
@@ -371,16 +372,16 @@ async function checkSqliteVersions(context: Context, fixture: UpgradeSubject, ba
   const { loaded } = context;
   const { target } = loaded;
   await mapLimit(context.engines, context.jobs, async (engine) => {
-    const fail = (message: string) => context.findings.push({ check: "sqlite-versions", severity: "fail", fixture: fixture.id, message: `with SQLite ${engine.version}, ${message}` });
+    const fail = (message: string, problem?: Problem) => context.findings.push({ check: "sqlite-versions", severity: "fail", fixture: fixture.id, message: `with SQLite ${engine.version}, ${message}`, ...(problem ? { problem } : {}) });
     const directory = context.scratch.copy(base, `sqlite-${engine.version}`);
     // The probe also shows whether the app can read with this version.
     const outcome = await open(context, target, directory, { engine, probe: true });
-    if (outcome.result.status !== "ok") return void fail(`${target.id} failed on it: ${describe(outcome, fixture.private)}`);
+    if (outcome.result.status !== "ok") return void fail(`${target.id} failed on it: ${describe(outcome, fixture.private)}`, "sqlite-fails");
     const now = stateOr(context, directory, (problem) => fail(`after ${target.id} upgraded it, ${problem}`));
     if (!now) return;
     const used = fixture.schemaVersion < target.schemaVersion ? writtenBy(directory, loaded.database) : engine.version;
     if (used !== engine.version) return void fail(`it was not tested: SQLite ${used} did the upgrade. ${ANOTHER_SQLITE}`);
-    for (const difference of differencesBetween(context, golden, { directory, state: now }, acrossRuns(context))) fail(`the upgraded database is different: ${difference}`);
+    for (const difference of differencesBetween(context, golden, { directory, state: now }, acrossRuns(context))) fail(`the upgraded database is different: ${difference}`, "sqlite-differs");
   });
 }
 
@@ -449,7 +450,7 @@ async function checkFreshEquivalence(context: Context, migrated: readonly { fixt
   const { loaded } = context;
   const fresh = context.scratch.directory("fresh");
   const outcome = await open(context, loaded.target, fresh);
-  const fail = (fixture: string, message: string) => context.findings.push({ check: "fresh-equivalence", severity: "fail", fixture, message });
+  const fail = (fixture: string, message: string, problem?: Problem) => context.findings.push({ check: "fresh-equivalence", severity: "fail", fixture, message, ...(problem ? { problem } : {}) });
   if (outcome.result.status !== "ok") return void fail("target", `${loaded.target.id} could not create a new database: ${describe(outcome)}`);
   if (!existsSync(join(fresh, loaded.database))) return void fail("target", `${loaded.target.id} did not create ${loaded.database}`);
   const schema = loaded.config.schema?.compare ?? "exact";
@@ -459,7 +460,7 @@ async function checkFreshEquivalence(context: Context, migrated: readonly { fixt
     const upgraded = state(context, golden);
     const objects = Object.fromEntries(Object.entries(upgraded.objects).filter(([key, { table }]) => freshState.objects[key] || !(table in leftovers)));
     for (const difference of compareStates(freshState, { ...upgraded, objects }, { schema, data: false, ignore: loaded.config.migrations ? [loaded.config.migrations.table] : [] })) {
-      fail(fixture.id, `the upgraded database differs from a fresh install: ${difference}`);
+      fail(fixture.id, `the upgraded database differs from a fresh install: ${difference}`, "not-like-new");
     }
   }
 }
@@ -486,9 +487,9 @@ async function checkSameVersion(context: Context): Promise<void> {
     });
     const [first, ...rest] = fresh;
     const fixture = `schema-${first!.release.schemaVersion}`;
-    const fail = (message: string) => context.findings.push({ check: "same-version", severity: "fail", fixture, message });
+    const fail = (message: string) => context.findings.push({ check: "same-version", severity: "fail", fixture, message, problem: "same-version-differs" });
     for (const { release, outcome } of fresh) {
-      if (outcome.result.status !== "ok") fail(`${release.id} could not create a new database: ${describe(outcome)}`);
+      if (outcome.result.status !== "ok") context.findings.push({ check: "same-version", severity: "fail", fixture, message: `${release.id} could not create a new database: ${describe(outcome)}` });
     }
     if (first!.outcome.result.status !== "ok") return;
     const expected = state(context, first!.directory);
@@ -514,18 +515,18 @@ async function checkRetreat(context: Context, golden: string): Promise<void> {
     return { release, copy, outcome: await open(context, release, copy) };
   });
   for (const { release, copy, outcome } of results) {
-    const add = (severity: Finding["severity"], message: string) =>
-      context.findings.push({ check: "retreat", severity, fixture: "target", message: `${release.id}: ${message}` });
+    const add = (severity: Finding["severity"], message: string, problem?: Problem) =>
+      context.findings.push({ check: "retreat", severity, fixture: "target", message: `${release.id}: ${message}`, ...(problem ? { problem } : {}) });
     const status = outcome.result.status;
     if (status === "ok" && !release.opensNewer) {
-      add("fail", `opened a schema-${loaded.target.schemaVersion} database without refusing (it only knows schema ${release.schemaVersion})`);
+      add("fail", `opened a schema-${loaded.target.schemaVersion} database without refusing (it only knows schema ${release.schemaVersion})`, "not-refused");
     } else if (status === "error" || status === "crashed") {
-      add("warn", `failed with an error that does not match the refusal pattern: ${describe(outcome)}`);
+      add("warn", `failed with an error that does not match the refusal pattern: ${describe(outcome)}`, "refused-oddly");
     }
     if (status !== "ok" || !release.opensNewer) {
-      const now = stateOr(context, copy, (problem) => add("fail", `after it ran, ${problem}`));
+      const now = stateOr(context, copy, (problem) => add("fail", `after it ran, ${problem}`, "newer-changed"));
       for (const difference of now ? differencesBetween(context, { directory: golden, state: original }, { directory: copy, state: now }) : []) {
-        add("fail", `changed the newer database: ${difference}`);
+        add("fail", `changed the newer database: ${difference}`, "newer-changed");
       }
       const { added, missing } = fileChanges(context, golden, copy);
       if (missing.length) add("warn", `deleted files next to the newer database: ${missing.join(", ")}`);
@@ -667,8 +668,8 @@ async function checkInterruptions(
   const target = loaded.target;
   const base = original.directory;
   const shownLabel = (point: CrashEvent) => pointLabel(context, point, fixture.private);
-  const add = (severity: Finding["severity"], message: string, point?: CrashEvent): void => {
-    findings.push({ check, severity, fixture: fixture.id, message, ...(point ? { point: { index: point.index, label: shownLabel(point) } } : {}) });
+  const add = (severity: Finding["severity"], message: string, point?: CrashEvent, problem?: Problem): void => {
+    findings.push({ check, severity, fixture: fixture.id, message, ...(problem ? { problem } : {}), ...(point ? { point: { index: point.index, label: shownLabel(point) } } : {}) });
   };
   const why = (outcome: ChildOutcome) => describe(outcome, fixture.private);
 
@@ -721,9 +722,9 @@ async function checkInterruptions(
     }
     if (stopped.outcome?.result.status === "ok") {
       // Failing is right. Going on is fine too, but only with a finished upgrade.
-      const now = stateOr(context, crashed, (problem) => add("fail", `${trouble}, but ${target.id} reported no error; ${problem}`, point));
+      const now = stateOr(context, crashed, (problem) => add("fail", `${trouble}, but ${target.id} reported no error; ${problem}`, point, "silently-incomplete"));
       for (const difference of now ? compareStates(golden.state, now, acrossRuns(context)) : []) {
-        add("fail", `${trouble}, but ${target.id} reported no error, and the upgrade is not complete: ${difference}`, point);
+        add("fail", `${trouble}, but ${target.id} reported no error, and the upgrade is not complete: ${difference}`, point, "silently-incomplete");
       }
     } else if (stopped.outcome?.result.status === "crashed") {
       add("warn", `when ${trouble}, ${target.id} did not report an error but ended early: ${why(stopped.outcome)}`, point);
@@ -737,25 +738,25 @@ async function checkInterruptions(
     const recovered = context.scratch.copy(crashed, "recover");
     const recovery = await open(context, target, recovered);
     if (recovery.result.status !== "ok") {
-      add("fail", `${after}, ${target.id} cannot open the database: ${why(recovery)}`, point);
+      add("fail", `${after}, ${target.id} cannot open the database: ${why(recovery)}`, point, "cannot-recover");
     } else {
-      const now = stateOr(context, recovered, (problem) => add("fail", `${after} and reopen, ${problem}`, point));
+      const now = stateOr(context, recovered, (problem) => add("fail", `${after} and reopen, ${problem}`, point, "recovers-wrong"));
       for (const difference of now ? differencesBetween(context, golden, { directory: recovered, state: now }, acrossRuns(context)) : []) {
-        add("fail", `${after} and reopen, the database differs from an uninterrupted upgrade: ${difference}`, point);
+        add("fail", `${after} and reopen, the database differs from an uninterrupted upgrade: ${difference}`, point, "recovers-wrong");
       }
       const { added, missing } = fileChanges(context, golden.directory, recovered);
       const shown = (names: readonly string[]) => fileNames(context, names, fixture.private);
       if (missing.length) add("warn", `files an uninterrupted upgrade leaves are missing after recovery: ${shown(missing)}`, point);
       const litter = await unexpectedLeftovers(context, check, fixture, recovered, added, {
         added: () => fileChanges(context, golden.directory, recovered).added,
-        fail: (problem) => add("fail", `${after} and recovery, ${problem}`, point),
+        fail: (message, problem) => add("fail", `${after} and recovery, ${message}`, point, problem),
       });
       if (litter.length) {
         const twice = check !== "power-loss" && await litterAfterSecond(context, check, crashed, point, golden.directory);
         if (twice && twice.length > litter.length) {
-          add("fail", `files pile up: ${litter.length} left behind after one ${check === "crash" ? "crash" : check === "disk-full" ? "full disk" : "read-only try"} here and recovery, ${twice.length} after two (${shown(twice)}); every interrupted upgrade adds more`, point);
+          add("fail", `files pile up: ${litter.length} left behind after one ${check === "crash" ? "crash" : check === "disk-full" ? "full disk" : "read-only try"} here and recovery, ${twice.length} after two (${shown(twice)}); every interrupted upgrade adds more`, point, "files-pile-up");
         } else {
-          add("warn", `files left behind after recovery: ${shown(litter)}`, point);
+          add("warn", `files left behind after recovery: ${shown(litter)}`, point, "files-left");
         }
       }
     }
@@ -767,27 +768,27 @@ async function checkInterruptions(
       // A crash can leave a file SQLite cannot read. Refusing it is right, as long as it stays as it was.
       const crashedState = stateOr(context, crashed, () => undefined);
       const now = stateOr(context, retreated, (problem) => {
-        if (crashedState) add("fail", `after ${fixtureRelease.id} refused the ${left} database, ${problem}`, point);
+        if (crashedState) add("fail", `after ${fixtureRelease.id} refused the ${left} database, ${problem}`, point, "old-changes");
       });
       const was = { directory: crashed, state: crashedState! };
       const differences = crashedState && now ? differencesBetween(context, was, { directory: retreated, state: now })
         : [...(sha256File(join(crashed, loaded.database)) === sha256File(join(retreated, loaded.database)) ? [] : ["its bytes changed"]), ...compareSidecars(crashed, retreated, context.sidecars)];
-      for (const difference of differences) add("fail", `${fixtureRelease.id} refused the ${left} database but changed it: ${difference}`, point);
+      for (const difference of differences) add("fail", `${fixtureRelease.id} refused the ${left} database but changed it: ${difference}`, point, "old-changes");
     } else if (retreat.result.status === "ok") {
-      const now = stateOr(context, retreated, (problem) => add("fail", `after ${fixtureRelease.id} opened the ${left} database, ${problem}`, point));
+      const now = stateOr(context, retreated, (problem) => add("fail", `after ${fixtureRelease.id} opened the ${left} database, ${problem}`, point, "old-differs"));
       if (baselineState && now) {
         // The upgrade got to a newer schema before it stopped. That schema is not this release's, but its own data has to be there.
         const newer = now.version > fixtureRelease.schemaVersion;
-        if (newer && !fixtureRelease.opensNewer) add("fail", `${fixtureRelease.id} opened the ${left} database without refusing, though its schema is already newer`, point);
+        if (newer && !fixtureRelease.opensNewer) add("fail", `${fixtureRelease.id} opened the ${left} database without refusing, though its schema is already newer`, point, "old-not-refused");
         const options = newer
           ? { ...acrossRuns(context), schema: false as const, ignore: [...Object.keys(loaded.expect.changes), ...fixture.changes], mayAppear: true }
           : { ...acrossRuns(context), ignore: loaded.config.migrations ? [loaded.config.migrations.table] : [] };
         for (const difference of differencesBetween(context, { directory: retreatBaseline, state: baselineState }, { directory: retreated, state: now }, options)) {
-          add("fail", `${fixtureRelease.id} opened the ${left} database but sees different data: ${difference}`, point);
+          add("fail", `${fixtureRelease.id} opened the ${left} database but sees different data: ${difference}`, point, "old-differs");
         }
       }
     } else {
-      add("fail", `${fixtureRelease.id} cannot open the ${left} database: ${why(retreat)}`, point);
+      add("fail", `${fixtureRelease.id} cannot open the ${left} database: ${why(retreat)}`, point, "old-fails");
     }
   }).finally(record.close);
   if (points.length && !reached) add("fail", check === "disk-full" ? "the disk never filled up where it did when recording, so nothing was tested" : "no crash point was reached, so no crash was tested");
@@ -810,8 +811,8 @@ async function checkTwoCopies(
   const check = "two-copies";
   const { loaded } = context;
   const { target } = loaded;
-  const add = (severity: Finding["severity"], message: string, point?: CrashEvent): void => {
-    context.findings.push({ check, severity, fixture: fixture.id, message, ...(point ? { point: { index: point.index, label: pointLabel(context, point, fixture.private) } } : {}) });
+  const add = (severity: Finding["severity"], message: string, point?: CrashEvent, problem?: Problem): void => {
+    context.findings.push({ check, severity, fixture: fixture.id, message, ...(problem ? { problem } : {}), ...(point ? { point: { index: point.index, label: pointLabel(context, point, fixture.private) } } : {}) });
   };
   const traces = new Scratch();
   try {
@@ -844,7 +845,7 @@ async function checkTwoCopies(
       reached++;
       context.stats.crashPoints++;
       const differences = (at: string, copy: string) => {
-        const now = stateOr(context, at, (problem) => add("fail", `${copy}, but ${problem}`, point));
+        const now = stateOr(context, at, (problem) => add("fail", `${copy}, but ${problem}`, point, "together-wrong"));
         return now ? compareStates(golden.state, now, acrossRuns(context)) : [];
       };
       const copies = [["the first copy", first], ["the second copy", second]] as const;
@@ -852,30 +853,30 @@ async function checkTwoCopies(
         const { result } = outcome;
         if (result.status === "ok" || result.status === "refused" || LOCKED.test("message" in result ? result.message : "")) continue;
         const stuck = "message" in result && result.message.startsWith("still running after");
-        add(stuck ? "fail" : "warn", `when two copies upgrade at once, ${copy} fails, and not because the database is locked: ${describe(outcome, fixture.private)}`, point);
+        add(stuck ? "fail" : "warn", `when two copies upgrade at once, ${copy} fails, and not because the database is locked: ${describe(outcome, fixture.private)}`, point, stuck ? "copy-hangs" : "copy-fails");
       }
       if (early) {
         for (const difference of differences(early, "the second copy reported no error")) {
-          add("fail", `the second copy reported no error while the first was not done, and the upgrade is not complete: ${difference}`, point);
+          add("fail", `the second copy reported no error while the first was not done, and the upgrade is not complete: ${difference}`, point, "together-wrong");
         }
       }
       const fine = copies.filter(([, outcome]) => outcome.result.status === "ok").map(([copy]) => copy);
       const wrong = fine.length ? differences(directory, "two copies upgraded at once") : [];
-      for (const difference of wrong) add("fail", `two copies upgraded at once, ${fine.length === 2 ? "neither" : fine[0]} reported ${fine.length === 2 ? "an" : "no"} error, and the database differs from a normal upgrade: ${difference}`, point);
+      for (const difference of wrong) add("fail", `two copies upgraded at once, ${fine.length === 2 ? "neither" : fine[0]} reported ${fine.length === 2 ? "an" : "no"} error, and the database differs from a normal upgrade: ${difference}`, point, "together-wrong");
 
       const again = await open(context, target, directory);
-      if (again.result.status !== "ok") return add("fail", `after two copies upgraded at once, ${target.id} cannot open the database: ${describe(again, fixture.private)}`, point);
-      const now = stateOr(context, directory, (problem) => add("fail", `after two copies upgraded at once and reopen, ${problem}`, point));
+      if (again.result.status !== "ok") return add("fail", `after two copies upgraded at once, ${target.id} cannot open the database: ${describe(again, fixture.private)}`, point, "together-breaks");
+      const now = stateOr(context, directory, (problem) => add("fail", `after two copies upgraded at once and reopen, ${problem}`, point, "together-breaks"));
       const { added, missing } = fileChanges(context, golden.directory, directory);
       for (const difference of now && !wrong.length ? differencesBetween(context, golden, { directory, state: now }, acrossRuns(context)) : []) {
-        add("fail", `after two copies upgraded at once and reopen, the database differs from a normal upgrade: ${difference}`, point);
+        add("fail", `after two copies upgraded at once and reopen, the database differs from a normal upgrade: ${difference}`, point, "together-wrong");
       }
       if (missing.length) add("warn", `files a normal upgrade leaves are missing after two at once: ${fileNames(context, missing, fixture.private)}`, point);
       const litter = await unexpectedLeftovers(context, "two-copies", fixture, directory, added, {
         added: () => fileChanges(context, golden.directory, directory).added,
-        fail: (problem) => add("fail", `after two copies upgraded at once, ${problem}`, point),
+        fail: (message, problem) => add("fail", `after two copies upgraded at once, ${message}`, point, problem),
       });
-      if (litter.length) add("warn", `files left behind after two copies upgraded at once: ${fileNames(context, litter, fixture.private)}`, point);
+      if (litter.length) add("warn", `files left behind after two copies upgraded at once: ${fileNames(context, litter, fixture.private)}`, point, "files-left");
     });
     if (points.length && !reached) add("fail", "no point was reached again after recording, so nothing was tested");
   } finally {

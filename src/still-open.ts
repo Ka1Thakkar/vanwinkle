@@ -11,6 +11,7 @@ import { Scratch } from "./files.ts";
 import { chooseMeetings, patienceFor, readMeetings, unrecorded } from "./meetings.ts";
 import { unexpectedLeftovers } from "./leftovers.ts";
 import { Hold } from "./runtime/hold.ts";
+import type { Problem } from "./problems.ts";
 import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
 import { compareStates, differingColumns, healthProblems, type DatabaseState } from "./sqlite/inspect.ts";
 import type { UpgradeSubject } from "./subjects.ts";
@@ -31,8 +32,8 @@ interface Snapshot {
 export async function checkStillOpen(context: Context, fixture: UpgradeSubject, release: Release, base: Snapshot, golden: Snapshot): Promise<void> {
   const { loaded, scratch } = context;
   const { target, config: { runtime } } = loaded;
-  const add = (severity: Finding["severity"], message: string, point?: CrashEvent): void => {
-    context.findings.push({ check: CHECK, severity, fixture: fixture.id, message, ...(point ? { point: { index: point.index, label: pointLabel(context, point, fixture.private) } } : {}) });
+  const add = (severity: Finding["severity"], message: string, point?: CrashEvent, problem?: Problem): void => {
+    context.findings.push({ check: CHECK, severity, fixture: fixture.id, message, ...(problem ? { problem } : {}), ...(point ? { point: { index: point.index, label: pointLabel(context, point, fixture.private) } } : {}) });
   };
   const note = (message: string): void => { context.notes.push({ check: CHECK, fixture: fixture.id, message }); };
   const why = (outcome: ChildOutcome) => describe(outcome, fixture.private);
@@ -68,17 +69,17 @@ export async function checkStillOpen(context: Context, fixture: UpgradeSubject, 
   /** What the two releases left. Used after every try, wherever the old one wrote. */
   const judge = async (directory: string, upgraded: ChildOutcome, used: ChildOutcome, point?: CrashEvent): Promise<void> => {
     for (const [id, outcome] of [[target.id, upgraded], [release.id, used]] as const) {
-      if ("message" in outcome.result && outcome.result.message.includes("still running after")) add("fail", `with both ${release.id} and ${target.id} on the database, ${id} hangs: ${why(outcome)}`, point);
+      if ("message" in outcome.result && outcome.result.message.includes("still running after")) add("fail", `with both ${release.id} and ${target.id} on the database, ${id} hangs: ${why(outcome)}`, point, "copy-hangs");
     }
     const { result } = upgraded;
     if (result.status !== "ok" && result.status !== "refused" && !LOCKED.test("message" in result ? result.message : "")) {
-      add("warn", `while ${release.id} has the database open, ${target.id} fails, and not because it is locked: ${why(upgraded)}`, point);
+      add("warn", `while ${release.id} has the database open, ${target.id} fails, and not because it is locked: ${why(upgraded)}`, point, "copy-fails");
     }
 
     const reopened = await open(context, target, directory);
     const after = `after ${release.id} ${writes ? "wrote to" : "closed"} the database it still had open`;
-    if (reopened.result.status !== "ok") return add("fail", `${after}, ${target.id} cannot open it: ${why(reopened)}${result.status === "ok" ? "" : ` (the upgrade had failed with ${why(upgraded)})`}`, point);
-    const state = stateOr(context, directory, (problem) => add("fail", `${after}, ${problem}`, point));
+    if (reopened.result.status !== "ok") return add("fail", `${after}, ${target.id} cannot open it: ${why(reopened)}${result.status === "ok" ? "" : ` (the upgrade had failed with ${why(upgraded)})`}`, point, "together-breaks");
+    const state = stateOr(context, directory, (problem) => add("fail", `${after}, ${problem}`, point, "together-breaks"));
     if (!state) return;
     const now = { directory, state };
     const worked = used.result.status === "ok";
@@ -90,14 +91,14 @@ export async function checkStillOpen(context: Context, fixture: UpgradeSubject, 
     for (const difference of differences) {
       add(isLoss(difference) ? "fail" : "warn", !writes ? `${after}, it is not as a normal upgrade leaves it: ${difference}`
         : worked ? `${release.id} reported that its write worked, but the database is not as if it had written before the upgrade: ${difference}`
-        : `${release.id} reported an error when it wrote, and the database is not as a normal upgrade leaves it: ${difference}`, point);
+        : `${release.id} reported an error when it wrote, and the database is not as a normal upgrade leaves it: ${difference}`, point, worked && writes && isLoss(difference) && ROWS.test(difference) ? "write-lost" : undefined);
     }
     const { added } = fileChanges(context, expected.directory, directory);
     const litter = await unexpectedLeftovers(context, CHECK, fixture, directory, added, {
       added: () => fileChanges(context, expected.directory, directory).added,
-      fail: (problem) => add("fail", `${after}, ${problem}`, point),
+      fail: (message, problem) => add("fail", `${after}, ${message}`, point, problem),
     });
-    if (litter.length) add("warn", `files left behind ${after}: ${fileNames(context, litter, fixture.private)}`, point);
+    if (litter.length) add("warn", `files left behind ${after}: ${fileNames(context, litter, fixture.private)}`, point, "files-left");
   };
 
   if (context.only?.point === undefined) {
@@ -190,10 +191,13 @@ export async function checkStillOpen(context: Context, fixture: UpgradeSubject, 
   }
 }
 
+/** A table with another number of rows. */
+const ROWS = /: (\d+) rows → (\d+)$/;
+
 /** Other values, or rows too many, are for the user to look at. Anything else is lost. */
 function isLoss(difference: string): boolean {
   if (/: values changed in /.test(difference)) return false;
-  const [, was, now] = /: (\d+) rows → (\d+)$/.exec(difference) ?? [];
+  const [, was, now] = ROWS.exec(difference) ?? [];
   return was === undefined || Number(now) < Number(was);
 }
 
