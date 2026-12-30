@@ -368,7 +368,8 @@ ways. First the old release stops partway through opening the database and the t
 does its whole upgrade, then the other way round.
 
 - Afterwards the target has to open the database, and it must be as if one release had
-  come after the other. Anything missing is a failure, anything extra a warning.
+  come after the other. Anything missing or different is a failure, anything extra a
+  warning.
 - If the target reports no error, its upgrade has to be complete, even while the old
   release still waits.
 - Either may fail because the database is locked, and the old one may refuse it.
@@ -664,6 +665,9 @@ An older version did its own work on a database that the new one was upgrading. 
 the schema version again after `BEGIN IMMEDIATE`, and stop if it is newer by then, not
 only if it is older. Create tables and remove old files only after that. Releases that
 shipped without this cannot be fixed, so also make sure only one version runs at a time.
+
+A table that differs only in the order of its columns is a sign that a migration ran
+twice, or after a later one. Look at what else that migration does.
 
 ### read-only fails
 
