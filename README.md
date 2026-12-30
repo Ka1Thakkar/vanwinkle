@@ -27,6 +27,7 @@ library, run through [commands](#apps-in-any-language), with the same checks.
 | `disk-full` | If the disk fills up during the upgrade, does the app notice, and can it finish once there is room? [Off by default.](#running-out-of-disk-space) |
 | `two-copies` | If two copies of the app upgrade the same database at once, does it end up as one upgrade would leave it? [Off by default.](#two-copies-at-once) |
 | `still-open` | If an old release still has the database open during the upgrade, is what it writes afterwards kept? [Off by default.](#an-old-release-that-is-still-open) |
+| `old-and-new` | If an old release and the target open the same database at once, does it end up as if one had come after the other? [Off by default.](#an-old-release-and-the-new-one-at-once) |
 | `read-only` | If the app may not write to the database, does it say so, and is the data still there afterwards? [Off by default.](#read-only-databases) |
 | `sqlite-versions` | Does the upgrade work, and give the same result, on [the other SQLite versions you list](#other-sqlite-versions)? |
 
@@ -39,7 +40,8 @@ once per point in a fresh process that kills itself (SIGKILL) at that point.
 Commands are crashed [another way](#apps-in-any-language). Both test process
 crashes; [losing power](#losing-power), [a full disk](#running-out-of-disk-space),
 [a second copy of the app](#two-copies-at-once),
-[an old release that is still open](#an-old-release-that-is-still-open) and
+[an old release that is still open](#an-old-release-that-is-still-open),
+[an old release that starts during the upgrade](#an-old-release-and-the-new-one-at-once) and
 [a read-only database](#read-only-databases) are checks of their own.
 
 An app that migrates in autocommit mode makes every statement a crash point,
@@ -349,6 +351,37 @@ database again is what `retreat` tests.
 old release only stays open and closes. Values that differ each time, such as
 random ids, are found by making the comparison run twice, and left out with a note.
 
+### An old release and the new one at once
+
+Two installs side by side, or a command-line tool next to an app, can open the same
+database at the same moment with different versions. The `old-and-new` check covers
+that, and is off unless you ask for it, with `--checks old-and-new` or in the config:
+
+```ts
+crash: { oldAndNew: true },
+```
+
+It works like [`two-copies`](#two-copies-at-once), with the same needs and blind spots,
+but one of the two is an old release: the one that made the fixture, and also the
+newest one before the target, which many users still have. Each pair is tried both
+ways. First the old release stops partway through opening the database and the target
+does its whole upgrade, then the other way round.
+
+- Afterwards the target has to open the database, and it must be as if one release had
+  come after the other. Anything missing or different is a failure, anything extra a
+  warning.
+- If the target reports no error, its upgrade has to be complete, even while the old
+  release still waits.
+- Either may fail because the database is locked, and the old one may refuse it.
+  If nothing is lost, another error is a warning for the target, and a note for the old
+  release, which has shipped and cannot be changed.
+
+This catches an old release that writes its own, lower schema version over the new one,
+creates a table again that the upgrade renamed, or cleans up files that the upgrade
+still needs. `crash.maxPoints` is shared between the pairs. In a finding's id, `old-2`
+means that the old release, with schema 2, was the one that waited, and `new-2` that
+the target did.
+
 With commands, `use` is one program. It opens the database, prints the line
 `vanwinkle: ready` (flush it), waits for a line on stdin, then writes, closes and
 exits:
@@ -625,6 +658,16 @@ Both copies decided to upgrade before either had the lock. Take the write lock f
 An older release wrote to a database that had been upgraded or replaced under it.
 Make sure only one version runs at a time, for example with a lock file. Do not
 replace the database file while another process may have it open.
+
+### old-and-new fails
+
+An older version did its own work on a database that the new one was upgrading. Check
+the schema version again after `BEGIN IMMEDIATE`, and stop if it is newer by then, not
+only if it is older. Create tables and remove old files only after that. Releases that
+shipped without this cannot be fixed, so also make sure only one version runs at a time.
+
+A table that differs only in the order of its columns is a sign that a migration ran
+twice, or after a later one. Look at what else that migration does.
 
 ### read-only fails
 

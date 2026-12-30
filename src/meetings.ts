@@ -1,7 +1,10 @@
-/** Choosing the moments of an upgrade where another process comes in between, for the two-copies and still-open checks. */
+/** Choosing the moments of an upgrade where another process comes in between, and stopping there, for the two-copies, still-open and old-and-new checks. */
+import { setTimeout as setTimer } from "node:timers/promises";
+import type { Release } from "./config.ts";
 import type { CrashEvent } from "./crash/instrument.ts";
-import { Replay, Unrecorded } from "./crash/writes.ts";
-import { couldNotRun, fileNames, type CheckName, type Context } from "./context.ts";
+import { Gate, Replay, Unrecorded, type Recording } from "./crash/writes.ts";
+import { couldNotRun, fileNames, open, type CheckName, type Context } from "./context.ts";
+import type { ChildOutcome } from "./runtime/node.ts";
 import type { UpgradeSubject } from "./subjects.ts";
 
 /** Evenly spaced picks, first and last included. */
@@ -26,16 +29,49 @@ export function readMeetings(context: Context, trace: string, start: string, fin
   return replay.meetings;
 }
 
-/** The moments to test, with a message when `crash.maxPoints` leaves some out. */
-export function chooseMeetings(context: Context, events: readonly CrashEvent[]): { readonly points: readonly CrashEvent[]; readonly reduced?: string } {
-  const { sampleInTransaction: sample = 3, maxPoints: max } = context.loaded.config.crash ?? {};
+export const reducedTo = (tested: number, total: number) => `coverage reduced by crash.maxPoints: tested ${tested} of ${total} points`;
+
+/** The moments to test, at most `max` of the `total` there are, with a message when that leaves some out. */
+export function chooseMeetings(
+  context: Context, events: readonly CrashEvent[], max = context.loaded.config.crash?.maxPoints,
+): { readonly points: readonly CrashEvent[]; readonly total: number; readonly reduced?: string } {
+  const { sampleInTransaction: sample = 3 } = context.loaded.config.crash ?? {};
   // Many moments are alike: reads with no write after them, and those where the lock is held.
   const alike = (held: boolean) => spread(events.filter(({ inTransaction, label }) => inTransaction && label.startsWith("while holding") === held), sample);
   const selected = [...events.filter(({ inTransaction }) => !inTransaction), ...alike(true), ...alike(false)].sort((a, b) => a.index - b.index);
   const only = context.only?.point;
-  if (only !== undefined) return { points: selected.filter(({ index }) => index === only) };
-  if (max === undefined || selected.length <= max) return { points: selected };
-  return { points: spread(selected, max), reduced: `coverage reduced by crash.maxPoints: tested ${max} of ${selected.length} points` };
+  if (only !== undefined) return { points: selected.filter(({ index }) => index === only), total: selected.length };
+  if (max === undefined || selected.length <= max) return { points: selected, total: selected.length };
+  return { points: spread(selected, max), total: selected.length, reduced: reducedTo(max, selected.length) };
+}
+
+/**
+ * Runs two releases in `directory` at once. The first stops at `record.gate`
+ * until the second is done, or for `patience` if that one waits for a lock.
+ * Without `second`, the first never got there. `early` is a copy of the files
+ * from when the second succeeded and the first still waited.
+ */
+export async function meetAt(
+  context: Context, waits: Release, comes: Release, record: Recording, directory: string, patience: number,
+): Promise<{ readonly first: ChildOutcome; readonly second?: ChildOutcome; readonly early?: string }> {
+  const gate = new Gate(record.trace);
+  let ended = false;
+  const first = open(context, waits, directory, { record, extraMs: patience }).finally(() => { ended = true; });
+  first.catch(() => {}); // awaited below, after the second
+  while (!ended && !gate.reached()) await setTimer(5);
+  if (!gate.reached()) return { first: await first };
+  const second = open(context, comes, directory, { extraMs: patience });
+  let early: string | undefined;
+  try {
+    const waiting = new AbortController();
+    const done = await Promise.race([second, setTimer(patience, undefined, { signal: waiting.signal }).catch(() => undefined)]);
+    waiting.abort();
+    if (done?.result.status === "ok" && !ended) early = context.scratch.copy(directory, "early");
+  } finally {
+    gate.resume();
+    await Promise.allSettled([first, second]);
+  }
+  return { first: await first, second: await second, early };
 }
 
 const UNSEEN = process.platform === "darwin"

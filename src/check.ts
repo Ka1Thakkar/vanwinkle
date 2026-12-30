@@ -3,20 +3,20 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
-import { setTimeout as setTimer } from "node:timers/promises";
 import { cacheDirectory, isCommandRuntime, loadConfig, type Release } from "./config.ts";
 import type { CrashEvent } from "./crash/instrument.ts";
 import { compareSidecars, hashDirectory, makeReadOnly, Scratch, sha256File, UnreadableDatabase } from "./files.ts";
 import { fixtureReleases, fixturesDirectory, readManifest, verifyFixtures } from "./fixtures.ts";
 import { PowerLoss } from "./crash/power.ts";
-import { firstRefused, Gate, recorderLibrary, recorderRejected, Replay, Unrecorded, type Recording } from "./crash/writes.ts";
+import { firstRefused, recorderLibrary, recorderRejected, Replay, Unrecorded, type Recording } from "./crash/writes.ts";
 import { capturedSubject, fixtureSubject, type UpgradeSubject } from "./subjects.ts";
 import { plainValue } from "./plain.ts";
 import type { Problem } from "./problems.ts";
 import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
 import { libraryRejected, prepareEngine, writtenBy, type Engine } from "./sqlite/engines.ts";
-import { chooseMeetings, patienceFor, readMeetings, spread, unrecorded } from "./meetings.ts";
+import { chooseMeetings, meetAt, patienceFor, readMeetings, spread, unrecorded } from "./meetings.ts";
 import { undeclared, unexpectedLeftovers, unusedLeftovers } from "./leftovers.ts";
+import { checkOldAndNew } from "./old-and-new.ts";
 import { checkStillOpen } from "./still-open.ts";
 import {
   acrossRuns, CHECKS, couldNotRun, describe, differencesBetween, digest, fileChanges, fileNames, LOCKED, open, pointLabel, releaseById, state, stateOr, volatile,
@@ -26,21 +26,21 @@ import { compareStates, healthProblems, missingFunction, registerStandIns, type 
 
 export { CHECKS, type CheckName, type Finding, type FindingTarget, type Note, type Untested } from "./context.ts";
 /** Checks that run once per fixture; the others report on the target or on releases. */
-export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash", "power-loss", "disk-full", "two-copies", "still-open", "read-only", "sqlite-versions"];
+export const PER_FIXTURE: readonly CheckName[] = ["upgrade", "fresh-equivalence", "preservation", "reopen", "path-independence", "crash", "power-loss", "disk-full", "two-copies", "still-open", "old-and-new", "read-only", "sqlite-versions"];
 /** Checks on states an interrupted upgrade leaves, whose findings name the point. */
 type Interruption = "crash" | "power-loss" | "disk-full" | "read-only";
 const interrupts = (check: CheckName): check is Interruption => check === "crash" || check === "power-loss" || check === "disk-full" || check === "read-only";
 /** Checks whose findings name a point of the upgrade. */
-const hasPoints = (check: CheckName) => interrupts(check) || check === "two-copies" || check === "still-open";
+const hasPoints = (check: CheckName) => interrupts(check) || check === "two-copies" || check === "still-open" || check === "old-and-new";
 
 /** A finding with its id, for `vanwinkle explain <id>`. */
 export interface ReportedFinding extends Finding {
-  /** `check/fixture`, plus `/point` for a crash point. */
+  /** `check/fixture`, plus `/point` for a crash point. The old-and-new check has which side waits before the point. */
   readonly id: string;
 }
 
 export function findingId(finding: Finding): string {
-  return [finding.check, finding.fixture, ...(finding.point ? [finding.point.index] : [])].join("/");
+  return [finding.check, finding.fixture, ...(finding.point?.waits ? [finding.point.waits] : []), ...(finding.point ? [finding.point.index] : [])].join("/");
 }
 
 export function parseFindingId(id: string): FindingTarget {
@@ -51,9 +51,10 @@ export function parseFindingId(id: string): FindingTarget {
   }
   const last = parts.at(-1)!;
   const point = hasPoints(check) && parts.length > 2 && /^\d+$/.test(last) ? Number(last) : undefined;
-  const fixture = parts.slice(1, point === undefined ? undefined : -1).join("/");
+  const waits = check === "old-and-new" && point !== undefined && parts.length > 3 && /^(old|new)-\d+$/.test(parts.at(-2)!) ? parts.at(-2) : undefined;
+  const fixture = parts.slice(1, point === undefined ? undefined : waits === undefined ? -1 : -2).join("/");
   if (!fixture) throw new Error(`${id} names no fixture`);
-  return { check, fixture, point };
+  return { check, fixture, point, ...(waits === undefined ? {} : { waits }) };
 }
 
 export interface CheckReport {
@@ -96,12 +97,12 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   const named = new Set<CheckName>(options.only ? [options.only.check] : options.checks ?? []);
   const enabled = options.only || options.checks ? named : new Set(CHECKS.filter((name) =>
     (name !== "power-loss" || loaded.config.crash?.powerLoss) && (name !== "disk-full" || loaded.config.crash?.diskFull) && (name !== "two-copies" || loaded.config.crash?.twoCopies) &&
-    (name !== "still-open" || loaded.config.crash?.stillOpen) && (name !== "read-only" || loaded.config.crash?.readOnly) && (name !== "sqlite-versions" || loaded.config.sqlite?.length)));
+    (name !== "still-open" || loaded.config.crash?.stillOpen) && (name !== "old-and-new" || loaded.config.crash?.oldAndNew) && (name !== "read-only" || loaded.config.crash?.readOnly) && (name !== "sqlite-versions" || loaded.config.sqlite?.length)));
   if (enabled.has("sqlite-versions") && !loaded.config.sqlite?.length) throw new Error("The sqlite-versions check needs sqlite in the config: the versions to test, and how to run them");
   if (enabled.has("still-open") && isCommandRuntime(loaded.config.runtime) && !loaded.config.runtime.command.use) throw new Error("With commands, the still-open check needs runtime.command.use, which keeps the database open and then writes to it");
   let recorder: string | undefined;
   let noRecorder: string | undefined;
-  const recorded = (["crash", "power-loss", "disk-full", "two-copies", "still-open"] as const).filter((name) => enabled.has(name) && (commands || name !== "crash"));
+  const recorded = (["crash", "power-loss", "disk-full", "two-copies", "still-open", "old-and-new"] as const).filter((name) => enabled.has(name) && (commands || name !== "crash"));
   if (recorded.length) {
     try {
       recorder = await recorderLibrary(cacheDirectory(loaded));
@@ -330,6 +331,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   }
   if (enabled.has("two-copies") && context.recorder) await checkTwoCopies(context, context.recorder, fixture, atBase, atGolden);
   if (enabled.has("still-open")) await checkStillOpen(context, fixture, fixtureRelease, atBase, atGolden);
+  if (enabled.has("old-and-new") && context.recorder) await checkOldAndNew(context, context.recorder, fixture, fixtureRelease, atBase, atGolden);
   if (enabled.has("sqlite-versions")) await checkSqliteVersions(context, fixture, base, atGolden);
   return golden;
 }
@@ -840,7 +842,7 @@ async function checkTwoCopies(
     let reached = 0;
     await mapLimit(points, context.jobs, async (point) => {
       const directory = context.scratch.copy(original.directory, `${check}-${point.index}`);
-      const { first, second, early } = await meetAt(context, recording(point.index), directory, patience);
+      const { first, second, early } = await meetAt(context, target, target, recording(point.index), directory, patience);
       if (!second) return add("warn", `this point was not reached, so it was not tested; the upgrade may not be deterministic (${describe(first, fixture.private)})`, point);
       reached++;
       context.stats.crashPoints++;
@@ -882,34 +884,6 @@ async function checkTwoCopies(
   } finally {
     traces.dispose();
   }
-}
-
-/**
- * Runs the target twice in `directory`. The first stops at `record.gate` until
- * the second is done, or for `patience` if that one waits for a lock. Without
- * `second`, the first never got there. `early` is a copy of the files from
- * when the second succeeded and the first still waited.
- */
-async function meetAt(context: Context, record: Recording, directory: string, patience: number): Promise<{ readonly first: ChildOutcome; readonly second?: ChildOutcome; readonly early?: string }> {
-  const { target } = context.loaded;
-  const gate = new Gate(record.trace);
-  let ended = false;
-  const first = open(context, target, directory, { record, extraMs: patience }).finally(() => { ended = true; });
-  first.catch(() => {}); // awaited below, after the second
-  while (!ended && !gate.reached()) await setTimer(5);
-  if (!gate.reached()) return { first: await first };
-  const second = open(context, target, directory, { extraMs: patience });
-  let early: string | undefined;
-  try {
-    const waiting = new AbortController();
-    const done = await Promise.race([second, setTimer(patience, undefined, { signal: waiting.signal }).catch(() => undefined)]);
-    waiting.abort();
-    if (done?.result.status === "ok" && !ended) early = context.scratch.copy(directory, "early");
-  } finally {
-    gate.resume();
-    await Promise.allSettled([first, second]);
-  }
-  return { first: await first, second: await second, early };
 }
 
 /**

@@ -276,6 +276,11 @@ export interface Config {
      */
     readonly stillOpen?: boolean;
     /**
+     * Run the `old-and-new` check with the others: an old release and the
+     * target that open the same database at once. Off by default.
+     */
+    readonly oldAndNew?: boolean;
+    /**
      * Run the `read-only` check with the others: an upgrade that may not
      * write to the database, its directory or both. Off by default.
      */
