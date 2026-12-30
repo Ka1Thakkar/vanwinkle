@@ -526,6 +526,24 @@ This catches, for example, an app that deletes a "stale" `-wal` on startup
 and loses that data. Capture fails if the
 release does not use WAL, or if nothing was left pending.
 
+### Tables without rows
+
+vanwinkle can only notice lost data that is in a fixture. After each run it lists the
+tables that the upgrade changes, or removes, while no fixture of that schema version
+has a row in them:
+
+> not tested with data, because the upgrade changes these tables but no fixture has rows
+> in them: drafts, tags (schema 3, 4)
+
+This never fails a run. If the app never writes to a table, say so:
+
+```ts
+expect: { empty: { drafts: "not used since 1.2" } },
+```
+
+A migration that only changes values, and not how the table is built, does not show up
+here.
+
 ### Synthesized fixtures
 
 Seeds only write what you thought of. `synthesize` adds a fixture per schema

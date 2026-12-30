@@ -214,6 +214,12 @@ export interface Config {
      * needs the node runtime.
      */
     readonly leftovers?: Readonly<Record<string, string | { readonly reason: string; readonly goneAfterMinutes: number }>>;
+    /**
+     * Tables that no fixture needs rows in, by name and mapped to a reason,
+     * such as one the app never writes to. The others are listed after a run
+     * when the upgrade changes them and they are empty.
+     */
+    readonly empty?: Readonly<Record<string, string>>;
   };
   readonly normalizeProbe?: (output: unknown, release: Release) => unknown;
   /**

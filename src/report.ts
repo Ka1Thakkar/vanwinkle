@@ -112,6 +112,7 @@ export function formatReport(report: CheckReport, options: Omit<ReportOptions, "
   lines.push(`${fails} failures, ${warns} warnings${options.strict && warns ? " (warnings fail too, with strict)" : ""}${report.untested.length ? `, ${report.untested.length} checks not run` : ""}`);
   for (const reason of reasons(report)) lines.push(`  not run: ${reason}`);
   for (const line of notes(report)) lines.push(`  note: ${line}`);
+  if (report.emptyTables.length) lines.push(`  ${NO_ROWS}: ${withoutRows(report).join("; ")}`);
   return lines.join("\n");
 }
 
@@ -215,6 +216,7 @@ function notes(report: CheckReport): string[] {
 }
 
 /** Room for the details lists: GitHub rejects a job summary over 1 MiB. */
+const NO_ROWS = "not tested with data, because the upgrade changes these tables but no fixture has rows in them";
 const SUMMARY_PROBLEMS = 50;
 
 export interface KeptDatabases {
@@ -255,6 +257,7 @@ export function formatMarkdown(report: CheckReport, options: ReportOptions & { /
   }
   const whole = report.checks.filter((name) => WHOLE_RUN[name]).map((name) => `${name} (${WHOLE_RUN[name]}) ${skipped(report, name, "target") ? "–" : cell(matching(name))}`);
   if (whole.length) lines.push(whole.join(" · "), "");
+  if (report.emptyTables.length) lines.push(`N${NO_ROWS.slice(1)}: ${md(withoutRows(report).join("; "))}. [What to do](https://github.com/Ka1Thakkar/vanwinkle#tables-without-rows)`, "");
 
   const problems = problemsIn(report.findings);
   const section = (failing: boolean) => {
@@ -292,6 +295,18 @@ export function formatMarkdown(report: CheckReport, options: ReportOptions & { /
   const warns = section(false);
   if (warns.length) lines.push("<details><summary>Warnings</summary>", "", ...warns, "</details>", "");
   return `${lines.join("\n")}\n`;
+}
+
+/** The empty tables, those of the same schema versions together. */
+function withoutRows({ emptyTables }: CheckReport): string[] {
+  const groups = new Map<string, string[]>();
+  for (const { table, schemaVersions } of emptyTables) {
+    const versions = schemaVersions.length > 3
+      ? `${schemaVersions.length} versions, schema ${schemaVersions[0]} to ${schemaVersions.at(-1)}`
+      : `schema ${schemaVersions.join(", ")}`;
+    groups.set(versions, [...(groups.get(versions) ?? []), table]);
+  }
+  return [...groups].map(([versions, tables]) => `${tables.join(", ")} (${versions})`);
 }
 
 /** Text from findings, made inert in Markdown: no HTML, table breaks or emphasis. */
