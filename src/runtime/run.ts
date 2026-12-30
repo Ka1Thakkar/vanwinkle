@@ -7,7 +7,7 @@ import type { Hold } from "./hold.ts";
 import type { ChildJob } from "./protocol.ts";
 import type { Engine } from "../sqlite/engines.ts";
 
-export type RunOptions = Partial<Pick<ChildJob, "op" | "probe" | "crash" | "abandon" | "laterMs">> & {
+export type RunOptions = Partial<Pick<ChildJob, "op" | "seed" | "probe" | "crash" | "abandon" | "laterMs">> & {
   /** Record what the release writes (see `crash/writes.ts`). */
   readonly record?: Recording;
   /** Another SQLite to run it on. */
@@ -26,7 +26,7 @@ export async function runRelease(loaded: LoadedConfig, release: Release, workDir
   if (isCommandRuntime(runtime)) {
     if (options.crash || options.abandon) throw new Error("The command runtime cannot stop a release partway");
     if (options.laterMs) throw new Error("The command runtime cannot move a release's clock");
-    return runCommands({ loaded, runtime, release, directory, workDir, op: options.op ?? "open", probe: options.probe, hold: options.hold, record: options.record, env: options.engine?.env, timeoutMs });
+    return runCommands({ loaded, runtime, release, directory, workDir, op: options.op ?? "open", seed: options.seed, probe: options.probe, hold: options.hold, record: options.record, env: options.engine?.env, timeoutMs });
   }
   const { record, engine, hold, extraMs: _, ...job } = options;
   const env = { ...process.env, ...engine?.env };

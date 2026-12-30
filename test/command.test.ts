@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, describe, it } from "node:test";
 import { captureFixtures, check, formatJUnit, formatReport, type CheckReport } from "../src/index.ts";
 import { loadConfig, prepareRelease } from "../src/config.ts";
@@ -193,6 +194,19 @@ describe("the command runtime", () => {
     await assert.rejects(captureFixtures({ configPath: write({ command: "seed: undefined," }) }), /runtime\.command\.seed is required/);
     await assert.rejects(captureFixtures({ configPath: write({ releases: `[{ id: "r1", schemaVersion: 1 }, { id: "r3", schemaVersion: 3 }]`, command: `open: ["python3", "{config}/app.py", "open", "{db}", "1"], seed: ["true"],` }) }),
       /r3 created a database at schema version 1, but the config says it writes 3/);
+  });
+
+  it("gives the seed command the name of a seed, or nothing", async () => {
+    const configPath = write({
+      command: `seed: ["python3", "-c", "import os, sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute('INSERT INTO notes (body) VALUES (?)', (sys.argv[2] + '/' + os.environ['VANWINKLE_SEED'],)); db.commit()", "{db}", "{seed}"],`,
+      config: `fixtures: { dir: "./fixtures", seeds: ["drafts"] },`,
+    });
+    const { fixtures } = await captureFixtures({ configPath });
+    const bodies = fixtures.map(({ id, file }) => {
+      const db = new DatabaseSync(join(configPath, "../fixtures", file), { readOnly: true });
+      try { return [id, db.prepare("SELECT body FROM notes").get()!.body]; } finally { db.close(); }
+    });
+    assert.deepEqual(bodies, [["schema-1", "/"], ["schema-1-drafts", "drafts/drafts"], ["schema-2", "/"], ["schema-2-drafts", "drafts/drafts"]]);
   });
 
   it("reports probe output that is not JSON", async () => {

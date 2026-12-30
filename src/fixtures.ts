@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { loadConfig, type LoadedConfig, type Release } from "./config.ts";
+import { loadConfig, namedSeeds, type LoadedConfig, type Release } from "./config.ts";
 import { releasePath, trackPath } from "./cleanup.ts";
 import { Scratch, sha256File, stateOf } from "./files.ts";
 import { runRelease } from "./runtime/run.ts";
@@ -24,6 +24,8 @@ export interface FixtureEntry {
    * committed data is still in `wal` and was never checkpointed into `file`.
    */
   readonly variant?: "wal-pending";
+  /** Which of `fixtures.seeds` it holds. */
+  readonly seed?: string;
   /** The WAL, installed as `<database>-wal`. Stored under another name so SQLite never pairs it with `file` in place. */
   readonly wal?: { readonly file: string; readonly sha256: string };
   /** Sidecar files captured with the database (see `Config.sidecars`). */
@@ -60,15 +62,18 @@ interface WantedFixture {
   readonly id: string;
   readonly release: Release;
   readonly variant?: "wal-pending" | "synthesized";
+  readonly seed?: string;
 }
 
-/** Every fixture the config asks for: one per schema version, plus `wal-pending` ones for the newest. */
+/** Every fixture the config asks for: one per schema version and named seed, plus `wal-pending` ones for the newest. */
 function wantedFixtures(loaded: LoadedConfig): WantedFixture[] {
   const releases = fixtureReleases(loaded);
   const walPending = Math.max(0, loaded.config.fixtures?.walPending ?? 0);
   const synthesize = loaded.config.fixtures?.synthesize;
   return [
     ...releases.map((release) => ({ id: `schema-${release.schemaVersion}`, release })),
+    ...namedSeeds(loaded.config).flatMap(({ name, from = 0 }) => releases.filter((release) => release.schemaVersion >= from)
+      .map((release) => ({ id: `schema-${release.schemaVersion}-${name}`, release, seed: name }))),
     ...(synthesize ? releases : [])
       .map((release) => ({ id: `schema-${release.schemaVersion}-synthesized`, release, variant: "synthesized" as const })),
     ...releases.slice(Math.max(0, releases.length - walPending))
@@ -109,7 +114,7 @@ export async function captureFixtures(options: FixtureOptions): Promise<FixtureM
 async function captureLocked(loaded: LoadedConfig, directory: string): Promise<FixtureManifest> {
   const manifest = readManifest(directory, loaded.config.subject);
   const fixtures = [...manifest.fixtures];
-  const order = (fixture: FixtureEntry) => (fixture.kind === "synthesized" ? 2 : fixture.variant ? 1 : 0);
+  const order = (fixture: FixtureEntry) => (fixture.kind === "synthesized" ? 3 : fixture.variant ? 2 : fixture.seed ? 1 : 0);
   const next = (): FixtureManifest => ({
     subject: loaded.config.subject,
     fixtures: fixtures.sort((a, b) => a.schemaVersion - b.schemaVersion || order(a) - order(b)),
@@ -119,7 +124,7 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
   const publish = (source: string, destination: string) => { freeze(source, destination); frozen.push(destination); };
   const scratch = new Scratch();
   try {
-    for (const { id, release, variant } of wantedFixtures(loaded)) {
+    for (const { id, release, variant, seed } of wantedFixtures(loaded)) {
       if (fixtures.some((fixture) => fixture.id === id)) continue;
       const file = `${id}.sqlite`;
       if (existsSync(join(directory, file))) throw new Error(`${file} exists but is not in the manifest; refusing to overwrite it`);
@@ -128,9 +133,10 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
       const abandon = variant === "wal-pending";
       const synthetic = variant === "synthesized";
       // A synthesized fixture starts from the empty database the release creates on first open.
-      const { result } = await runRelease(loaded, release, work, { op: synthetic ? "open" : "seed", abandon });
+      const { result } = await runRelease(loaded, release, work, { op: synthetic ? "open" : "seed", seed, abandon });
       if (result.status !== "ok") {
-        throw new Error(`Capturing ${id} with ${release.id} failed: ${"message" in result ? result.message : result.status}`);
+        const hint = seed ? `. If that release cannot hold this data yet, set the first schema version that can: { name: "${seed}", from: … }` : "";
+        throw new Error(`Capturing ${id} with ${release.id} failed: ${"message" in result ? result.message : result.status}${hint}`);
       }
       if (abandon) {
         const problem = walPendingProblem(scratch, dbPath);
@@ -142,6 +148,10 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
       const { version } = stateOf(work, loaded.database, loaded.config.migrations?.version);
       if (version !== release.schemaVersion) {
         throw new Error(`Capturing ${id}: ${release.id} created a database at schema version ${version}, but the config says it writes ${release.schemaVersion}`);
+      }
+      const plain = seed && fixtures.find((fixture) => fixture.id === `schema-${release.schemaVersion}`);
+      if (plain && sameData(scratch, loaded, join(directory, plain.file), dbPath)) {
+        throw new Error(`Capturing ${id}: it has the same data as ${plain.id}. The seed has to write something else when it gets the name "${seed}"; for versions that cannot hold it, set from`);
       }
       let synthesized: SynthesisResult | undefined;
       if (synthetic) {
@@ -169,6 +179,7 @@ async function captureLocked(loaded: LoadedConfig, directory: string): Promise<F
         id, release: release.id, schemaVersion: release.schemaVersion, file,
         sha256: sha256File(join(directory, file)), kind: synthetic ? "synthesized" : "seeded",
         ...(variant === "wal-pending" ? { variant } : {}),
+        ...(seed ? { seed } : {}),
         ...(synthesized ? { synthesized } : {}),
         ...(wal ? { wal } : {}),
         ...(sidecars.length ? { sidecars } : {}),
@@ -241,6 +252,13 @@ function walPendingProblem(scratch: Scratch, dbPath: string): string | undefined
   return undefined;
 }
 
+/** Reads a copy of the frozen file, because opening one can leave WAL files next to it. */
+function sameData(scratch: Scratch, loaded: LoadedConfig, frozen: string, dbPath: string): boolean {
+  const copy = join(scratch.directory("plain"), "copy.sqlite");
+  copyFileSync(frozen, copy);
+  return !compareStates(readState(copy), readState(dbPath), { volatile: loaded.expect.volatile }).length;
+}
+
 /** Problems with the fixture set: tampered files, and schema versions without a fixture. */
 export async function verifyFixtures(options: FixtureOptions): Promise<string[]> {
   const loaded = await loadConfig(options.configPath);
@@ -262,9 +280,9 @@ export async function verifyFixtures(options: FixtureOptions): Promise<string[]>
       else if (sha256File(sidecarPath) !== sidecar.sha256) problems.push(`${fixture.id}: sidecar ${sidecar.name} does not match the manifest (fixtures are frozen)`);
     }
   }
-  for (const { id, release, variant } of wantedFixtures(loaded)) {
+  for (const { id, release, variant, seed } of wantedFixtures(loaded)) {
     if (!manifest.fixtures.some((fixture) => fixture.id === id)) {
-      problems.push(`schema version ${release.schemaVersion} (${release.id}) has no ${variant ? `${variant} ` : ""}fixture; run vanwinkle fixtures capture`);
+      problems.push(`schema version ${release.schemaVersion} (${release.id}) has no ${variant ?? seed ? `${variant ?? seed} ` : ""}fixture; run vanwinkle fixtures capture`);
     }
   }
   return problems;

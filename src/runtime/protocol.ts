@@ -11,6 +11,8 @@ export interface ChildJob {
   readonly workDir: string;
   readonly resultPath: string;
   readonly op: "open" | "seed" | "use";
+  /** With `seed`: which of `fixtures.seeds` to write. */
+  readonly seed?: string;
   readonly probe?: boolean;
   /** With `use`: the file to make once the database is open, and the one to wait for before writing. */
   readonly hold?: { readonly ready: string; readonly go: string };

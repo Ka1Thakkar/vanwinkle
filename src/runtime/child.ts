@@ -73,7 +73,7 @@ let probe: unknown;
 try {
   if (job.op === "seed") {
     if (!runtime.seed) throw new Error("runtime.seed is required to capture seeded fixtures");
-    await runtime.seed(handle, release, module);
+    await runtime.seed(handle, release, module, job.seed);
     if (job.abandon) {
       result({ status: "ok" });
       killSelf();

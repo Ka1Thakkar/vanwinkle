@@ -1,4 +1,4 @@
-import type { CapturedFixture, CommandRuntime, Config, Invariant, Release, Runtime, SqliteEngine } from "./config.ts";
+import type { CapturedFixture, CommandRuntime, Config, Invariant, NamedSeed, Release, Runtime, SqliteEngine } from "./config.ts";
 import type { GitSource } from "./materialize.ts";
 import type { MigrationFormat } from "./migrations.ts";
 import type { DiscoverConfig } from "./releases.ts";
@@ -56,6 +56,7 @@ const config = options<Config>({
   refusal: any,
   fixtures: options<NonNullable<Config["fixtures"]>>({
     dir: any, walPending: any, synthesize: options<SynthesisOptions>({ rows: any, wideIntegers: any }),
+    seeds: list(options<NamedSeed>({ name: any, from: any })),
   }),
   captured: list(options<CapturedFixture>({ id: any, path: any, release: any, sha256: any, sidecars: any, private: any, changes: any })),
   schema: options<NonNullable<Config["schema"]>>({ compare: any, leftovers: any }),

@@ -179,9 +179,10 @@ export default defineConfig({
 ```
 
 Commands start without a shell, in the release's directory. `{db}`,
-`{release}`, `{version}`, `{directory}` and `{config}` (the config file's
-directory) are filled in, and are also in the environment as `VANWINKLE_DB`
-and so on. A command can also be a function of the release that returns the list.
+`{release}`, `{version}`, `{directory}`, `{config}` (the config file's
+directory) and, for `seed`, [`{seed}`](#more-data-for-the-same-versions) are filled in,
+and are also in the environment as `VANWINKLE_DB` and so on. A command can also
+be a function of the release that returns the list.
 
 Exit code 0 means it worked. A release refuses a database by failing with
 output that matches `refusal`; without a `refusal` pattern, by exiting with
@@ -543,6 +544,37 @@ expect: { empty: { drafts: "not used since 1.2" } },
 
 A migration that only changes values, and not how the table is built, does not show up
 here.
+
+To add rows, use a named seed.
+
+### More data for the same versions
+
+Fixtures are frozen, so changing `seed` only affects schema versions that have no fixture
+yet. A named seed adds a fixture for every version, next to the ones you have:
+
+```ts
+runtime: {
+  // ...
+  seed: (handle, release, db, name) => {
+    handle.addNote("hello");
+    if (name === "drafts") handle.addDraft("not finished");
+  },
+},
+fixtures: { dir: "./fixtures", seeds: ["drafts"] },
+```
+
+`vanwinkle fixtures capture` then writes `schema-1-drafts`, `schema-2-drafts` and so on,
+each with that release's own code. `name` is undefined for the plain fixtures. With
+commands, `{seed}` and `VANWINKLE_SEED` hold the name, and are empty for the plain ones.
+
+If old releases did not have the feature, give the first schema version that did:
+
+```ts
+seeds: [{ name: "drafts", from: 3 }],
+```
+
+Each name adds a full set of checks per schema version, so one seed that fills several
+tables is faster than several seeds.
 
 ### Synthesized fixtures
 
