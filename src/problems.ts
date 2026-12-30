@@ -9,6 +9,7 @@ const CAUSES: Partial<Record<CheckName | "fixtures", string>> = {
   "read-only": "If the app may not write to the database when it upgrades it",
   "two-copies": "If the app is started twice and both copies upgrade the database",
   "still-open": "If an older version still has the database open during the upgrade",
+  "old-and-new": "If an older version opens the database while the new one upgrades it",
 };
 
 /** Kinds of problem. Findings that are none of these have no `problem`, and are shown as they are. */

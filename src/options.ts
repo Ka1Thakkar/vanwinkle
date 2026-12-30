@@ -74,7 +74,7 @@ const config = options<Config>({
   cacheDir: any,
   timeoutMs: any,
   crash: options<NonNullable<Config["crash"]>>({
-    sampleInTransaction: any, maxPoints: any, powerLoss: any, diskFull: any, twoCopies: any, stillOpen: any, readOnly: any,
+    sampleInTransaction: any, maxPoints: any, powerLoss: any, diskFull: any, twoCopies: any, stillOpen: any, oldAndNew: any, readOnly: any,
   }),
 });
 

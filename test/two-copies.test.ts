@@ -116,7 +116,8 @@ describe("two copies at once", () => {
 
   it("runs only when it is asked for", async () => {
     const { configPath } = await run({});
-    assert.ok(!(await check({ configPath })).checks.includes("two-copies"));
+    const { checks } = await check({ configPath });
+    assert.ok(!checks.includes("two-copies") && !checks.includes("old-and-new"));
     const { configPath: on } = await run({}, "crash: { twoCopies: true }");
     assert.ok((await check({ configPath: on })).checks.includes("two-copies"));
   });

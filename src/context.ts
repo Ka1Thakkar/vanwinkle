@@ -11,7 +11,7 @@ import type { Engine } from "./sqlite/engines.ts";
 import { compareStates, type CompareOptions, type DatabaseState } from "./sqlite/inspect.ts";
 import type { UpgradeSubject } from "./subjects.ts";
 
-export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash", "power-loss", "disk-full", "two-copies", "still-open", "read-only", "sqlite-versions"] as const;
+export const CHECKS = ["upgrade", "fresh-equivalence", "same-version", "preservation", "reopen", "path-independence", "retreat", "crash", "power-loss", "disk-full", "two-copies", "still-open", "old-and-new", "read-only", "sqlite-versions"] as const;
 export type CheckName = (typeof CHECKS)[number];
 
 export interface Finding {
@@ -22,8 +22,8 @@ export interface Finding {
   readonly message: string;
   /** What kind of problem it is, when it is a known one. */
   readonly problem?: Problem;
-  /** For findings of the crash, power-loss, disk-full, two-copies, still-open and read-only checks: where. */
-  readonly point?: { readonly index: number; readonly label: string };
+  /** For findings of the crash, power-loss, disk-full, two-copies, still-open, old-and-new and read-only checks: where. `waits` is the side that stops there, in the old-and-new check. */
+  readonly point?: { readonly index: number; readonly waits?: string; readonly label: string };
 }
 
 /** What `explain` narrows a run to. */
@@ -31,6 +31,8 @@ export interface FindingTarget {
   readonly check: CheckName;
   readonly fixture: string;
   readonly point?: number;
+  /** For the old-and-new check: `old-` or `new-` for the side that waits, and the old release's schema version. */
+  readonly waits?: string;
 }
 
 export interface Untested {
@@ -63,7 +65,7 @@ export interface Context {
   readonly processes: Set<string>;
   /** Other versions of SQLite, for the sqlite-versions check. */
   engines: readonly Engine[];
-  /** Records what releases write, for the power-loss, disk-full, two-copies and still-open checks, and with commands for the crash check. Undefined when neither needs it. */
+  /** Records what releases write, for the power-loss, disk-full, two-copies, still-open and old-and-new checks, and with commands for the crash check. Undefined when neither needs it. */
   readonly recorder?: string;
   /** Why there is no recorder, when a check wanted it. */
   readonly noRecorder?: string;
