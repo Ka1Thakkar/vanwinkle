@@ -3,7 +3,7 @@
 Until 1.0, a minor version may change the config, the reports or what a check
 finds.
 
-## Unreleased
+## 0.6.0
 
 - A new check, `old-and-new`: an old release and the target that open the same
   database at once. Off by default.

@@ -83,7 +83,7 @@ vanwinkle is not on npm yet. In CI, use the [GitHub Action](#github-action),
 which needs no install. To run it yourself, clone it next to your app:
 
 ```sh
-git clone --branch v0.5.0 https://github.com/Ka1Thakkar/vanwinkle.git
+git clone --branch v0.6.0 https://github.com/Ka1Thakkar/vanwinkle.git
 cd vanwinkle && npm ci --omit=dev
 ```
 
@@ -378,7 +378,11 @@ does its whole upgrade, then the other way round.
 
 This catches an old release that writes its own, lower schema version over the new one,
 creates a table again that the upgrade renamed, or cleans up files that the upgrade
-still needs. `crash.maxPoints` is shared between the pairs. In a finding's id, `old-2`
+still needs. `crash.maxPoints` is shared between the pairs.
+
+When one waits for a lock that the other holds, both go on at the same time after 3
+seconds, and what happens then can differ from run to run. `explain` may need a few tries
+to find such a problem again. In a finding's id, `old-2`
 means that the old release, with schema 2, was the one that waited, and `new-2` that
 the target did.
 
@@ -686,7 +690,7 @@ there. Avoid it, or ship your own SQLite.
   with:
     fetch-depth: 0        # needed when releases are built from git history
 - run: npm ci             # if your config or releases import your dependencies
-- uses: Ka1Thakkar/vanwinkle@v0.5.0
+- uses: Ka1Thakkar/vanwinkle@v0.6.0
   with:
     config: vanwinkle.config.ts
 ```
