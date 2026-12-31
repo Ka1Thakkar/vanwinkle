@@ -16,6 +16,7 @@ import { mapLimit, type ChildOutcome } from "./runtime/node.ts";
 import { libraryRejected, prepareEngine, writtenBy, type Engine } from "./sqlite/engines.ts";
 import { chooseMeetings, meetAt, patienceFor, readMeetings, spread, unrecorded } from "./meetings.ts";
 import { undeclared, unexpectedLeftovers, unusedLeftovers } from "./leftovers.ts";
+import { emptyTables, type EmptyTable, type UpgradedState } from "./empty-tables.ts";
 import { checkOldAndNew } from "./old-and-new.ts";
 import { checkStillOpen } from "./still-open.ts";
 import {
@@ -67,6 +68,8 @@ export interface CheckReport {
   /** Checks that could not run, such as every check on a fixture the target failed to open. Not passes. */
   readonly untested: readonly Untested[];
   readonly notes: readonly Note[];
+  /** Tables that the upgrade changes, but that no fixture has rows in. Not a finding: nothing is known to be wrong. Empty when narrowed with `only`. */
+  readonly emptyTables: readonly EmptyTable[];
   /** `crashPoints` counts the points where a crash really happened. */
   readonly stats: { crashPoints: number; distinctCrashStates: number; releaseRuns: number; durationMs: number };
   /** With `keep`: where the databases were kept, or null when they were private and deleted. */
@@ -149,13 +152,14 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
   const keep = options.keep && (options.keepPrivate || !subjects.some((subject) => subject.private)) ? options.keep : undefined;
   if (keep) context.scratch = new Scratch(keep);
   const libraries = new Scratch();
+  const states: UpgradedState[] = [];
   try {
     if (context.enabled.has("sqlite-versions")) context.engines = await usableEngines(context, libraries);
     const upgraded: { fixture: UpgradeSubject; golden: string }[] = [];
     for (const fixture of subjects) {
       let golden: string | undefined;
       try {
-        golden = await checkFixture(context, fixture);
+        golden = await checkFixture(context, fixture, states);
       } catch (error) {
         if (!(error instanceof UnreadableDatabase)) throw error;
         context.findings.push({ check: "fixtures", severity: "fail", fixture: fixture.id, message: `SQLite cannot read it: ${error.message}` });
@@ -189,6 +193,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
       for (const problem of subject.verifyUnchanged()) context.findings.push({ check: "fixtures", severity: "fail", fixture: subject.id, message: problem });
     }
   }
+  const empty = options.only ? [] : emptyTables(context, states);
   return {
     subject: loaded.config.subject,
     target: loaded.target.id,
@@ -197,6 +202,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
     findings: context.findings.map((finding) => ({ id: findingId(finding), ...finding })),
     untested: context.untested,
     notes: context.notes,
+    emptyTables: empty,
     stats: { ...context.stats, durationMs: Math.round(performance.now() - started) },
     ...(options.keep ? { kept: keep ?? null } : {}),
   };
@@ -205,7 +211,7 @@ export async function check(options: CheckOptions): Promise<CheckReport> {
 // ---------------------------------------------------------------------------
 
 /** Upgrade one fixture to the target and run every per-fixture check. Returns the golden directory. */
-async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<string | undefined> {
+async function checkFixture(context: Context, fixture: UpgradeSubject, states: UpgradedState[]): Promise<string | undefined> {
   const { loaded, findings, enabled } = context;
   const target = loaded.target;
   const fixtureRelease = releaseById(loaded, fixture.release);
@@ -224,6 +230,7 @@ async function checkFixture(context: Context, fixture: UpgradeSubject): Promise<
   }
   const after = stateOr(context, golden, (problem) => fail("upgrade", "unreadable", `after ${target.id} upgraded it, ${problem}`));
   if (!after) return undefined;
+  states.push({ schemaVersion: fixture.schemaVersion, before, after });
   const atBase = { directory: base, state: before };
   const atGolden = { directory: golden, state: after };
 

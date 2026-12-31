@@ -60,7 +60,7 @@ const config = options<Config>({
   captured: list(options<CapturedFixture>({ id: any, path: any, release: any, sha256: any, sidecars: any, private: any, changes: any })),
   schema: options<NonNullable<Config["schema"]>>({ compare: any, leftovers: any }),
   expect: options<NonNullable<Config["expect"]>>({
-    volatile: any, changes: any, probe: any,
+    volatile: any, changes: any, probe: any, empty: any,
     leftovers: named(options<{ reason: string; goneAfterMinutes: number }>({ reason: any, goneAfterMinutes: any })),
   }),
   normalizeProbe: any,

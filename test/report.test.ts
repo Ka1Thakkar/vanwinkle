@@ -14,6 +14,7 @@ const report = (findings: CheckReport["findings"], untested: CheckReport["untest
   findings,
   untested,
   notes: [],
+  emptyTables: [],
   stats: { crashPoints: 4, distinctCrashStates: 3, releaseRuns: 20, durationMs: 1500 },
 });
 
