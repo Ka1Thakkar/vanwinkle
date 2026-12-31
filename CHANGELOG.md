@@ -3,7 +3,7 @@
 Until 1.0, a minor version may change the config, the reports or what a check
 finds.
 
-## Unreleased
+## 0.7.0
 
 - Reports list the tables that the upgrade changes while no fixture has rows in them.
   This does not fail the run. `expect.empty` leaves tables out, with a reason.
