@@ -26,6 +26,8 @@ export interface CommandValues {
   readonly release: string;
   readonly version: string;
   readonly db?: string;
+  /** For the `seed` command only. */
+  readonly seed?: string;
 }
 
 /** The command with its placeholders filled in. Braces that are not a known placeholder stay as they are. */
@@ -34,7 +36,7 @@ export function resolveCommand(command: Command, release: Release, values: Comma
   if (!Array.isArray(argv) || !argv.length || argv.some((part) => typeof part !== "string")) {
     throw new Error(`A command must be a list of strings: the program, then its arguments (for ${release.id})`);
   }
-  return argv.map((part: string) => part.replace(/\{(config|directory|release|version|db)\}/g, (whole, name: keyof CommandValues) => values[name] ?? whole));
+  return argv.map((part: string) => part.replace(/\{(config|directory|release|version|db|seed)\}/g, (whole, name: keyof CommandValues) => values[name] ?? whole));
 }
 
 export function commandEnvironment(runtime: CommandRuntime, values: CommandValues): NodeJS.ProcessEnv {
@@ -54,6 +56,8 @@ export interface CommandRun {
   /** Holds the database. */
   readonly workDir: string;
   readonly op: "open" | "seed" | "use";
+  /** With `seed`: which of `fixtures.seeds` to write. */
+  readonly seed?: string;
   readonly probe?: boolean;
   /** With `use`. */
   readonly hold?: Hold;
@@ -72,6 +76,7 @@ export async function runCommands(run: CommandRun): Promise<ChildOutcome> {
     const values: CommandValues = {
       config: loaded.directory, directory: run.directory, release: release.id,
       version: String(release.schemaVersion), db: join(directory, loaded.database),
+      ...(command === seed ? { seed: run.seed ?? "" } : {}),
     };
     const env = { ...commandEnvironment(runtime, values), ...run.env };
     return execute(resolveCommand(command, release, values), run.directory, record ? recordingEnvironment(record, directory, env) : env, run.timeoutMs, hold);

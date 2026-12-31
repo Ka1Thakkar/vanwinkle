@@ -7,6 +7,9 @@ finds.
 
 - Reports list the tables that the upgrade changes while no fixture has rows in them.
   This does not fail the run. `expect.empty` leaves tables out, with a reason.
+- `fixtures.seeds` names more sets of data. Each adds a fixture per schema version, next
+  to the ones that are already frozen. `runtime.seed` gets the name as its last argument;
+  commands get it as `{seed}`.
 
 ## 0.6.0
 

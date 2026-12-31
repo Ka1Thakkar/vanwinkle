@@ -45,8 +45,11 @@ export interface Release {
 export interface Runtime<Module = any, Handle = any> {
   open(module: Module, path: string, release: Release): Handle | Promise<Handle>;
   close(handle: Handle, release: Release): void | Promise<void>;
-  /** Writes representative data through the release's own API, for fixtures. */
-  seed?(handle: Handle, release: Release, module: Module): void | Promise<void>;
+  /**
+   * Writes representative data through the release's own API, for fixtures.
+   * `name` is one of `fixtures.seeds`, or undefined for the plain fixture.
+   */
+  seed?(handle: Handle, release: Release, module: Module, name?: string): void | Promise<void>;
   /**
    * One write through the release's own API, for the `still-open` check, such
    * as adding a note. It runs on a database that already holds what `seed`
@@ -76,7 +79,10 @@ export interface CommandRuntime {
   readonly command: {
     /** Opens the database as the app does on start, migrates it, and exits. */
     readonly open: Command;
-    /** Writes representative data, for fixtures. Runs after `open`. */
+    /**
+     * Writes representative data, for fixtures. Runs after `open`. `{seed}` is
+     * one of `fixtures.seeds`, or empty for the plain fixture.
+     */
     readonly seed?: Command;
     /** Prints what the app reads as one JSON value on stdout; see `Runtime.probe`. Runs on a copy, after `open`. */
     readonly probe?: Command;
@@ -111,6 +117,9 @@ export interface SqliteEngine {
   readonly env?: Readonly<Record<string, string>>;
 }
 
+export const namedSeeds = (config: Config): NamedSeed[] =>
+  (config.fixtures?.seeds ?? []).map((seed) => (typeof seed === "string" ? { name: seed } : seed));
+
 export const isCommandRuntime = (runtime: Runtime | CommandRuntime): runtime is CommandRuntime => runtime.command !== undefined;
 
 /**
@@ -132,6 +141,14 @@ export interface CapturedFixture {
   readonly private?: boolean;
   /** Intended changes for this database only, like `expect.changes`. */
   readonly changes?: Readonly<Record<string, string>>;
+}
+
+/** A second set of data for fixtures; see `Config.fixtures.seeds`. */
+export interface NamedSeed {
+  /** Lowercase letters, digits and dashes: it becomes part of the fixture's id and file name. */
+  readonly name: string;
+  /** The first schema version that can hold this data. Default: all of them. */
+  readonly from?: number;
 }
 
 export interface Invariant {
@@ -182,6 +199,12 @@ export interface Config {
      * write such rows, so treat their findings as leads, not proof.
      */
     readonly synthesize?: boolean | SynthesisOptions;
+    /**
+     * Also capture a fixture per schema version for each of these names, which
+     * `runtime.seed` gets as its last argument. It adds data without touching
+     * the fixtures that are already frozen.
+     */
+    readonly seeds?: readonly (string | NamedSeed)[];
   };
   /** Databases captured from real installs, checked like fixtures. */
   readonly captured?: readonly CapturedFixture[];
@@ -351,6 +374,15 @@ export async function loadConfig(path: string): Promise<LoadedConfig> {
   whole("crash.maxPoints", config.crash?.maxPoints, 1);
   whole("crash.sampleInTransaction", config.crash?.sampleInTransaction, 0);
   whole("fixtures.walPending", config.fixtures?.walPending, 0);
+  const seeds = new Set<string>();
+  for (const { name, from } of namedSeeds(config)) {
+    if (typeof name !== "string" || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) throw new Error(`fixtures.seeds: a name has only lowercase letters, digits and dashes, got ${JSON.stringify(name)}`);
+    if (name === "wal-pending" || name === "synthesized") throw new Error(`fixtures.seeds: ${name} is the name of another kind of fixture`);
+    if (seeds.has(name)) throw new Error(`fixtures.seeds: ${name} is listed twice`);
+    seeds.add(name);
+    whole(`fixtures.seeds ${name}: from`, from, 0);
+    if (from !== undefined && from > previous) throw new Error(`fixtures.seeds ${name}: no release has schema version ${from} or later`);
+  }
   const versions = new Set<string>();
   for (const { version, node, library, env } of config.sqlite ?? []) {
     if (!/^3\.\d+\.\d+$/.test(version)) throw new Error(`sqlite: a version looks like 3.32.2, got ${version}`);
